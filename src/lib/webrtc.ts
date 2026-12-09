@@ -223,6 +223,18 @@ export class PeerTransferManager {
     }
   }
 
+  public acceptManyIncoming(transferIds: string[]): void {
+    for (const id of transferIds) {
+      this.acceptIncomingTransfer(id);
+    }
+  }
+
+  public declineManyIncoming(transferIds: string[]): void {
+    for (const id of transferIds) {
+      this.declineIncomingTransfer(id);
+    }
+  }
+
   public acceptIncomingTransfer(transferId: string): void {
     const state = this.incoming.get(transferId);
     if (!state) return;

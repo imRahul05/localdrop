@@ -7,6 +7,8 @@ interface TransferListProps {
   transfers: FileTransferItem[];
   onAccept: (transferId: string) => void;
   onDecline: (transferId: string) => void;
+  onAcceptAll: (transferIds: string[]) => void;
+  onDeclineAll: (transferIds: string[]) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -24,11 +26,90 @@ export function TransferList({
   transfers,
   onAccept,
   onDecline,
+  onAcceptAll,
+  onDeclineAll,
 }: TransferListProps) {
   if (transfers.length === 0) return null;
 
+  const pendingIncoming = transfers.filter(
+    (item) => item.direction === 'receive' && item.status === 'waiting-accept',
+  );
+  const completedDownloads = transfers.filter(
+    (item) =>
+      item.direction === 'receive' &&
+      item.status === 'completed' &&
+      Boolean(item.downloadUrl),
+  );
+
+  function handleSaveAll(): void {
+    completedDownloads.forEach((item, index) => {
+      if (!item.downloadUrl) return;
+      const url = item.downloadUrl;
+      const fileName = item.fileName;
+      window.setTimeout(() => {
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = fileName;
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+      }, index * 180);
+    });
+  }
+
   return (
-    <section className="animate-float-in w-full space-y-2">
+    <section className="animate-float-in w-full space-y-2.5">
+      {pendingIncoming.length >= 2 || completedDownloads.length >= 2 ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/10 bg-[#12161c]/95 px-4 py-3">
+          <span className="text-xs font-medium text-[#8b95a5]">
+            {pendingIncoming.length >= 2
+              ? `${pendingIncoming.length} incoming files (${formatBytes(
+                  pendingIncoming.reduce((sum, item) => sum + item.fileSize, 0),
+                )})`
+              : `${completedDownloads.length} files ready to save`}
+          </span>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {pendingIncoming.length >= 2 ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onDeclineAll(pendingIncoming.map((item) => item.transferId))
+                  }
+                  className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-[#f3f5f8] transition-colors hover:bg-white/[0.08]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Decline All
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onAcceptAll(pendingIncoming.map((item) => item.transferId))
+                  }
+                  className="inline-flex items-center gap-1 rounded-full bg-blue-500 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-400"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  Accept All ({pendingIncoming.length})
+                </button>
+              </>
+            ) : null}
+
+            {completedDownloads.length >= 2 ? (
+              <button
+                type="button"
+                onClick={handleSaveAll}
+                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Save All ({completedDownloads.length})
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
       {transfers.map((item) => (
         <div
           key={item.transferId}

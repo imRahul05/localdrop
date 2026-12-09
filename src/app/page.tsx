@@ -562,6 +562,8 @@ export default function HomePage() {
             transfers={transfers}
             onAccept={(id) => managerRef.current?.acceptIncomingTransfer(id)}
             onDecline={(id) => managerRef.current?.declineIncomingTransfer(id)}
+            onAcceptAll={(ids) => managerRef.current?.acceptManyIncoming(ids)}
+            onDeclineAll={(ids) => managerRef.current?.declineManyIncoming(ids)}
           />
         </div>
       </main>
