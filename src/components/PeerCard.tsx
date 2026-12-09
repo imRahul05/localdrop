@@ -1,18 +1,24 @@
 'use client';
 
 import { useRef, useState } from 'react';
-import { KeyRound, Laptop, Smartphone, Tablet } from 'lucide-react';
+import { Check, KeyRound, Laptop, Smartphone, Tablet } from 'lucide-react';
 import type { PeerDevice } from '@/types/signaling';
 
 interface PeerCardProps {
   peer: PeerDevice;
   activeProgress?: number;
+  selectionMode?: boolean;
+  isSelected?: boolean;
+  onToggleSelect?: (peerId: string) => void;
   onSendFiles: (peerId: string, files: File[]) => void;
 }
 
 export function PeerCard({
   peer,
   activeProgress,
+  selectionMode = false,
+  isSelected = false,
+  onToggleSelect,
   onSendFiles,
 }: PeerCardProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -49,6 +55,26 @@ export function PeerCard({
     }
   }
 
+  function handleClick(): void {
+    if (selectionMode && onToggleSelect) {
+      onToggleSelect(peer.id);
+      return;
+    }
+    inputRef.current?.click();
+  }
+
+  const orbStateClass = isDragging
+    ? 'scale-110 bg-blue-500/20 shadow-[0_0_32px_rgba(59,130,246,0.45)] ring-blue-400'
+    : isSelected
+      ? 'scale-105 bg-emerald-500/15 shadow-[0_0_28px_rgba(16,185,129,0.28)] ring-emerald-400'
+      : 'bg-[#12161c] ring-white/10 group-hover:scale-105 group-hover:bg-[#161c24] group-hover:shadow-[0_0_24px_rgba(59,130,246,0.22)] group-hover:ring-blue-400/50';
+
+  const iconColorClass = isDragging
+    ? 'text-blue-300'
+    : isSelected
+      ? 'text-emerald-300'
+      : 'text-slate-200 group-hover:text-blue-400';
+
   return (
     <div className="animate-float-in flex flex-col items-center">
       <input
@@ -61,7 +87,7 @@ export function PeerCard({
 
       <button
         type="button"
-        onClick={() => inputRef.current?.click()}
+        onClick={handleClick}
         onDragOver={(event) => {
           event.preventDefault();
           setIsDragging(true);
@@ -71,15 +97,7 @@ export function PeerCard({
         className="group relative flex flex-col items-center gap-2.5 rounded-2xl p-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
       >
         <div
-          className={`relative flex h-20 w-20 items-center justify-center rounded-full transition-all duration-200 ${
-            isDragging
-              ? 'scale-110 bg-blue-500/20 shadow-[0_0_32px_rgba(59,130,246,0.45)]'
-              : 'bg-[#12161c] group-hover:scale-105 group-hover:bg-[#161c24] group-hover:shadow-[0_0_24px_rgba(59,130,246,0.22)]'
-          } ring-1 ${
-            isDragging
-              ? 'ring-blue-400'
-              : 'ring-white/10 group-hover:ring-blue-400/50'
-          }`}
+          className={`relative flex h-20 w-20 items-center justify-center rounded-full ring-1 transition-all duration-200 ${orbStateClass}`}
         >
           {isTransferring ? (
             <svg
@@ -110,12 +128,20 @@ export function PeerCard({
           ) : null}
 
           <DeviceIcon
-            className={`h-8 w-8 transition-colors duration-200 ${
-              isDragging
-                ? 'text-blue-300'
-                : 'text-slate-200 group-hover:text-blue-400'
-            }`}
+            className={`h-8 w-8 transition-colors duration-200 ${iconColorClass}`}
           />
+
+          {selectionMode ? (
+            <span
+              className={`absolute -right-0.5 -top-0.5 flex h-6 w-6 items-center justify-center rounded-full transition-all duration-150 ${
+                isSelected
+                  ? 'scale-100 bg-emerald-500 text-slate-950 shadow-[0_0_12px_rgba(16,185,129,0.6)]'
+                  : 'border border-white/25 bg-[#12161c] text-transparent'
+              }`}
+            >
+              <Check className="h-3.5 w-3.5 stroke-[3]" />
+            </span>
+          ) : null}
 
           {peer.scope === 'key' ? (
             <span
@@ -132,7 +158,11 @@ export function PeerCard({
             {peer.name}
           </p>
           <p className="truncate text-[11px] text-[#8b95a5]">
-            {isTransferring ? `${activeProgress}%` : peer.os}
+            {isTransferring
+              ? `${activeProgress}%`
+              : isSelected
+                ? 'Selected'
+                : peer.os}
           </p>
         </div>
       </button>

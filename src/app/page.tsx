@@ -3,12 +3,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
+  CheckSquare,
   KeyRound,
   Laptop,
   Pencil,
+  Send,
   ShieldCheck,
   Smartphone,
   Tablet,
+  Users,
   X,
 } from 'lucide-react';
 import { KeyPairingPanel } from '@/components/KeyPairingPanel';
@@ -61,6 +64,8 @@ export default function HomePage() {
   const [lanUrls, setLanUrls] = useState<string[]>([]);
   const [showPhoneQr, setShowPhoneQr] = useState(false);
   const [showKeyPanel, setShowKeyPanel] = useState(false);
+  const [isMultiSelect, setIsMultiSelect] = useState(false);
+  const [selectedPeerIds, setSelectedPeerIds] = useState<string[]>([]);
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [sendError, setSendError] = useState<string | null>(null);
 
@@ -69,6 +74,8 @@ export default function HomePage() {
   const activeKeyRef = useRef<string | null>(null);
   const profileRef = useRef<LocalDeviceProfile>(SSR_SAFE_PROFILE);
   const managerRef = useRef<PeerTransferManager | null>(null);
+  const multiInputRef = useRef<HTMLInputElement | null>(null);
+  const broadcastTargetsRef = useRef<string[]>([]);
 
   const sendWsMessage = useCallback((msg: ClientMessage) => {
     const socket = socketRef.current;
@@ -225,6 +232,43 @@ export default function HomePage() {
     }
   }
 
+  function handleToggleSelectPeer(peerId: string): void {
+    setSelectedPeerIds((prev) =>
+      prev.includes(peerId)
+        ? prev.filter((id) => id !== peerId)
+        : [...prev, peerId],
+    );
+  }
+
+  function openMultiFilePicker(targetIds: string[]): void {
+    if (targetIds.length === 0) return;
+    broadcastTargetsRef.current = targetIds;
+    multiInputRef.current?.click();
+  }
+
+  async function handleMultiFileChange(
+    event: React.ChangeEvent<HTMLInputElement>,
+  ): Promise<void> {
+    const selected = event.target.files;
+    const targets = broadcastTargetsRef.current;
+    event.target.value = '';
+    if (!selected || selected.length === 0 || targets.length === 0) return;
+    if (!managerRef.current) return;
+
+    setSendError(null);
+    try {
+      await managerRef.current.sendFilesToPeers(targets, Array.from(selected));
+      setIsMultiSelect(false);
+      setSelectedPeerIds([]);
+    } catch (error) {
+      setSendError(
+        error instanceof Error
+          ? error.message
+          : 'Failed to send files to selected devices.',
+      );
+    }
+  }
+
   function handleCreateKey(): void {
     setKeyError(null);
     sendWsMessage({ type: 'create-key' });
@@ -249,6 +293,9 @@ export default function HomePage() {
     return active?.progress;
   }
 
+  const validSelectedIds = selectedPeerIds.filter((id) =>
+    peers.some((peer) => peer.id === id),
+  );
   const primaryLanUrl = lanUrls[0] ?? '';
   const SelfIcon =
     deviceProfile.deviceKind === 'mobile'
@@ -380,15 +427,70 @@ export default function HomePage() {
 
           {/* Discovered Peers */}
           {peers.length > 0 ? (
-            <div className="relative z-10 mb-8 flex flex-wrap items-center justify-center gap-6 sm:gap-10">
-              {peers.map((peer) => (
-                <PeerCard
-                  key={peer.id}
-                  peer={peer}
-                  activeProgress={getActiveProgressForPeer(peer.id)}
-                  onSendFiles={(id, files) => void handleSendFiles(id, files)}
-                />
-              ))}
+            <div className="relative z-10 mb-6 flex flex-col items-center gap-5">
+              <div className="flex flex-wrap items-center justify-center gap-6 sm:gap-10">
+                {peers.map((peer) => (
+                  <PeerCard
+                    key={peer.id}
+                    peer={peer}
+                    activeProgress={getActiveProgressForPeer(peer.id)}
+                    selectionMode={isMultiSelect}
+                    isSelected={validSelectedIds.includes(peer.id)}
+                    onToggleSelect={handleToggleSelectPeer}
+                    onSendFiles={(id, files) => void handleSendFiles(id, files)}
+                  />
+                ))}
+              </div>
+
+              <input
+                ref={multiInputRef}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(event) => void handleMultiFileChange(event)}
+              />
+
+              {peers.length >= 2 ? (
+                <div className="animate-float-in flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMultiSelect((prev) => !prev);
+                      setSelectedPeerIds([]);
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                      isMultiSelect
+                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                        : 'border-white/10 bg-[#12161c] text-[#f3f5f8] hover:bg-white/[0.08]'
+                    }`}
+                  >
+                    <CheckSquare className="h-3.5 w-3.5" />
+                    {isMultiSelect ? 'Cancel select' : 'Select multiple'}
+                  </button>
+
+                  {isMultiSelect && validSelectedIds.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => openMultiFilePicker(validSelectedIds)}
+                      className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      Send to Selected ({validSelectedIds.length})
+                    </button>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openMultiFilePicker(peers.map((peer) => peer.id))
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-full bg-blue-500 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-400"
+                  >
+                    <Users className="h-3.5 w-3.5" />
+                    Send to All ({peers.length})
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -438,9 +540,11 @@ export default function HomePage() {
               )}
 
               <p className="text-center text-xs text-[#8b95a5]">
-                {peers.length > 0
-                  ? 'Tap or drop files onto any device above'
-                  : 'Waiting for nearby devices on your Wi-Fi'}
+                {isMultiSelect
+                  ? 'Tap devices to select them, then click Send to Selected'
+                  : peers.length > 0
+                    ? 'Tap or drop files onto any device above'
+                    : 'Waiting for nearby devices on your Wi-Fi'}
               </p>
             </div>
           </div>

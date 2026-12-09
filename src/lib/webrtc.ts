@@ -100,8 +100,10 @@ export interface PeerTransferCallbacks {
   onTransferUpdate: (item: FileTransferItem) => void;
 }
 
-const CHUNK_SIZE = 65_536;
-const BUFFER_HIGH_WATER = 1_048_576;
+const DEFAULT_CHUNK_SIZE = 65_536;
+const MAX_CHUNK_SIZE = 262_144;
+const FRAME_OVERHEAD_BYTES = 128;
+const BUFFER_HIGH_WATER = 4_194_304;
 const TRANSFER_ID_LEN = 36;
 
 const RTC_CONFIG: RTCConfiguration = {
@@ -151,14 +153,33 @@ export class PeerTransferManager {
     this.callbacks = callbacks;
   }
 
+  public async sendFilesToPeers(
+    peerIds: string[],
+    files: File[],
+  ): Promise<void> {
+    if (peerIds.length === 0 || files.length === 0) return;
+    const results = await Promise.allSettled(
+      peerIds.map((peerId) => this.sendFilesToPeer(peerId, files)),
+    );
+    const firstRejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    if (firstRejected) {
+      throw firstRejected.reason instanceof Error
+        ? firstRejected.reason
+        : new Error('Failed to send files to one or more devices.');
+    }
+  }
+
   public async sendFilesToPeer(peerId: string, files: File[]): Promise<void> {
     const channel = await this.ensureChannel(peerId);
+    const chunkSize = this.getEffectiveChunkSize(peerId);
     const passphrase = this.callbacks.getPairingPassphrase();
     const canAes = Boolean(passphrase && isWebCryptoAvailable());
 
     for (const file of files) {
       const transferId = createTransferUuid();
-      const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+      const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
       const saltBase64 = canAes ? generateSaltBase64() : '';
       const aesKey =
         canAes && passphrase ? await deriveAesKey(passphrase, saltBase64) : null;
@@ -537,10 +558,21 @@ export class PeerTransferManager {
     }
   }
 
+  private getEffectiveChunkSize(peerId: string): number {
+    const pc = this.connections.get(peerId);
+    const maxSctp = pc?.sctp?.maxMessageSize;
+    if (!maxSctp || maxSctp <= FRAME_OVERHEAD_BYTES) {
+      return DEFAULT_CHUNK_SIZE;
+    }
+    const capped = Math.min(maxSctp - FRAME_OVERHEAD_BYTES, MAX_CHUNK_SIZE);
+    return Math.max(DEFAULT_CHUNK_SIZE, capped);
+  }
+
   private async streamFileChunks(state: OutgoingTransferState): Promise<void> {
     const channel = this.channels.get(state.peerId);
     if (!channel || channel.readyState !== 'open') return;
 
+    const chunkSize = this.getEffectiveChunkSize(state.peerId);
     const encoder = new TextEncoder();
     const idBytes = encoder.encode(state.transferId);
     let offset = 0;
@@ -550,7 +582,7 @@ export class PeerTransferManager {
         await this.waitForBufferDrain(channel);
       }
 
-      const sliceEnd = Math.min(offset + CHUNK_SIZE, state.file.size);
+      const sliceEnd = Math.min(offset + chunkSize, state.file.size);
       const rawSlice = new Uint8Array(
         await state.file.slice(offset, sliceEnd).arrayBuffer(),
       );
