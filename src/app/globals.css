@@ -60,11 +60,43 @@ body {
   animation: float-in 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+@keyframes packet-travel {
+  0% {
+    transform: translateX(-20%);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(480%);
+    opacity: 0;
+  }
+}
+
+.animate-packet-1 {
+  animation: packet-travel 1.4s ease-in-out infinite;
+}
+
+.animate-packet-2 {
+  animation: packet-travel 1.4s ease-in-out 0.45s infinite;
+}
+
+.animate-packet-3 {
+  animation: packet-travel 1.4s ease-in-out 0.9s infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-radar-1,
   .animate-radar-2,
   .animate-radar-3,
-  .animate-float-in {
+  .animate-float-in,
+  .animate-packet-1,
+  .animate-packet-2,
+  .animate-packet-3 {
     animation: none;
   }
 }

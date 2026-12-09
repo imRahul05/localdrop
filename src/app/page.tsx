@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   CheckSquare,
+  Gamepad2,
   KeyRound,
   Laptop,
   Pencil,
@@ -18,6 +19,7 @@ import { KeyPairingPanel } from '@/components/KeyPairingPanel';
 import { PeerCard } from '@/components/PeerCard';
 import { QrCodeBox } from '@/components/QrCodeBox';
 import { TransferList } from '@/components/TransferList';
+import { TransferMiniGame } from '@/components/TransferMiniGame';
 import {
   detectDeviceProfile,
   saveDeviceName,
@@ -64,6 +66,7 @@ export default function HomePage() {
   const [lanUrls, setLanUrls] = useState<string[]>([]);
   const [showPhoneQr, setShowPhoneQr] = useState(false);
   const [showKeyPanel, setShowKeyPanel] = useState(false);
+  const [showMiniGame, setShowMiniGame] = useState(false);
   const [isMultiSelect, setIsMultiSelect] = useState(false);
   const [selectedPeerIds, setSelectedPeerIds] = useState<string[]>([]);
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
@@ -296,6 +299,9 @@ export default function HomePage() {
   const validSelectedIds = selectedPeerIds.filter((id) =>
     peers.some((peer) => peer.id === id),
   );
+  const hasActiveTransfer = transfers.some(
+    (item) => item.status === 'transferring',
+  );
   const primaryLanUrl = lanUrls[0] ?? '';
   const SelfIcon =
     deviceProfile.deviceKind === 'mobile'
@@ -354,8 +360,26 @@ export default function HomePage() {
           <button
             type="button"
             onClick={() => {
+              setShowMiniGame((prev) => !prev);
+              setShowPhoneQr(false);
+              setShowKeyPanel(false);
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+              showMiniGame
+                ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
+                : 'border-white/10 bg-white/[0.04] text-[#f3f5f8] hover:bg-white/[0.08]'
+            }`}
+          >
+            <Gamepad2 className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Play</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               setShowKeyPanel((prev) => !prev);
               setShowPhoneQr(false);
+              setShowMiniGame(false);
             }}
             className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
               showKeyPanel || activeKey
@@ -557,13 +581,21 @@ export default function HomePage() {
         ) : null}
 
         {/* Transfers Dock */}
-        <div className="w-full max-w-xl">
+        <div className="w-full max-w-xl space-y-3">
+          {showMiniGame ? (
+            <TransferMiniGame
+              isTransferring={hasActiveTransfer}
+              onClose={() => setShowMiniGame(false)}
+            />
+          ) : null}
+
           <TransferList
             transfers={transfers}
             onAccept={(id) => managerRef.current?.acceptIncomingTransfer(id)}
             onDecline={(id) => managerRef.current?.declineIncomingTransfer(id)}
             onAcceptAll={(ids) => managerRef.current?.acceptManyIncoming(ids)}
             onDeclineAll={(ids) => managerRef.current?.declineManyIncoming(ids)}
+            onOpenMiniGame={() => setShowMiniGame(true)}
           />
         </div>
       </main>

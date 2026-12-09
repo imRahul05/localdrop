@@ -1,7 +1,16 @@
 'use client';
 
 import { useState } from 'react';
-import { Check, Download, Eye, FileIcon, Lock, X } from 'lucide-react';
+import {
+  Check,
+  Download,
+  Eye,
+  FileIcon,
+  Gamepad2,
+  Lock,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import type { FileTransferItem } from '@/lib/webrtc';
 
 interface TransferListProps {
@@ -10,6 +19,7 @@ interface TransferListProps {
   onDecline: (transferId: string) => void;
   onAcceptAll: (transferIds: string[]) => void;
   onDeclineAll: (transferIds: string[]) => void;
+  onOpenMiniGame?: () => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -29,10 +39,15 @@ export function TransferList({
   onDecline,
   onAcceptAll,
   onDeclineAll,
+  onOpenMiniGame,
 }: TransferListProps) {
   const [revealedIds, setRevealedIds] = useState<string[]>([]);
 
   if (transfers.length === 0) return null;
+
+  const hasActiveTransfer = transfers.some(
+    (item) => item.status === 'transferring',
+  );
 
   function toggleReveal(transferId: string): void {
     setRevealedIds((prev) =>
@@ -71,6 +86,23 @@ export function TransferList({
 
   return (
     <section className="animate-float-in w-full space-y-2.5">
+      {hasActiveTransfer && onOpenMiniGame ? (
+        <div className="flex items-center justify-between gap-3 rounded-2xl border border-blue-500/25 bg-blue-500/[0.06] px-4 py-2.5">
+          <div className="flex items-center gap-2 text-xs text-blue-200">
+            <Sparkles className="h-3.5 w-3.5 text-blue-400" />
+            <span>Transferring in the background — want to play while waiting?</span>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenMiniGame}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-blue-500 px-3.5 py-1 text-xs font-semibold text-white transition-colors hover:bg-blue-400"
+          >
+            <Gamepad2 className="h-3.5 w-3.5" />
+            Play Packet Catch
+          </button>
+        </div>
+      ) : null}
+
       {pendingIncoming.length >= 2 || completedDownloads.length >= 2 ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/10 bg-[#12161c]/95 px-4 py-3">
           <span className="text-xs font-medium text-[#8b95a5]">
@@ -245,7 +277,7 @@ export function TransferList({
           </div>
 
           {item.status === 'transferring' || item.status === 'completed' ? (
-            <div className="mt-3 h-1 w-full overflow-hidden rounded-full bg-white/[0.06]">
+            <div className="relative mt-3 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
               <div
                 className={`h-full transition-all duration-150 ${
                   item.status === 'completed'
@@ -254,6 +286,13 @@ export function TransferList({
                 }`}
                 style={{ width: `${item.progress}%` }}
               />
+              {item.status === 'transferring' ? (
+                <div className="pointer-events-none absolute inset-0 overflow-hidden">
+                  <span className="animate-packet-1 absolute top-0 h-full w-10 rounded-full bg-white/45 blur-[1px]" />
+                  <span className="animate-packet-2 absolute top-0 h-full w-8 rounded-full bg-sky-200/40 blur-[1px]" />
+                  <span className="animate-packet-3 absolute top-0 h-full w-6 rounded-full bg-white/35 blur-[1px]" />
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
