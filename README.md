@@ -1,6 +1,17 @@
 # LocalDrop
 
+![Next.js](https://img.shields.io/badge/Next.js-16-black?logo=next.js)
+![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)
+![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-4-06B6D4?logo=tailwindcss&logoColor=white)
+![WebRTC](https://img.shields.io/badge/WebRTC-P2P-333333?logo=webrtc&logoColor=white)
+![WebSockets](https://img.shields.io/badge/WebSockets-Signaling-010101)
+![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue)
+
 Private, zero-tracking peer-to-peer file sharing for iPhone, Android, tablets, and laptops. Share directly over your local Wi-Fi or across different networks with a 6-digit pairing key.
+
+**Live App:** https://giving-charisma-production-5638cd33.up.railway.app
+
+![LocalDrop Radar UI](docs/screenshot.png)
 
 ## Features
 
