@@ -5,6 +5,7 @@ import {
   generateSaltBase64,
   isWebCryptoAvailable,
 } from '@/lib/crypto';
+import { generateFilePreview } from '@/lib/preview';
 import type {
   ClientSignalPayload,
   IceCandidatePayload,
@@ -33,6 +34,7 @@ export interface FileTransferItem {
   speedBps: number;
   status: TransferStatus;
   isAesEncrypted: boolean;
+  previewDataUrl?: string;
   downloadUrl?: string;
   errorMessage?: string;
 }
@@ -46,6 +48,7 @@ interface FileOfferControl {
   totalChunks: number;
   saltBase64: string;
   isAesEncrypted: boolean;
+  previewDataUrl?: string;
 }
 
 interface FileAcceptControl {
@@ -75,6 +78,7 @@ interface OutgoingTransferState {
   file: File;
   aesKey: CryptoKey | null;
   isAesEncrypted: boolean;
+  previewDataUrl?: string;
   startedAt: number;
 }
 
@@ -89,6 +93,7 @@ interface IncomingTransferState {
   receivedBytes: number;
   aesKey: CryptoKey | null;
   isAesEncrypted: boolean;
+  previewDataUrl?: string;
   startedAt: number;
   accepted: boolean;
 }
@@ -183,6 +188,7 @@ export class PeerTransferManager {
       const saltBase64 = canAes ? generateSaltBase64() : '';
       const aesKey =
         canAes && passphrase ? await deriveAesKey(passphrase, saltBase64) : null;
+      const previewDataUrl = await generateFilePreview(file);
 
       const state: OutgoingTransferState = {
         transferId,
@@ -190,6 +196,7 @@ export class PeerTransferManager {
         file,
         aesKey,
         isAesEncrypted: Boolean(aesKey),
+        previewDataUrl,
         startedAt: Date.now(),
       };
       this.outgoing.set(transferId, state);
@@ -207,6 +214,7 @@ export class PeerTransferManager {
         speedBps: 0,
         status: 'waiting-accept',
         isAesEncrypted: state.isAesEncrypted,
+        previewDataUrl,
       });
 
       const offerMsg: FileOfferControl = {
@@ -218,6 +226,7 @@ export class PeerTransferManager {
         totalChunks,
         saltBase64,
         isAesEncrypted: state.isAesEncrypted,
+        previewDataUrl,
       };
       channel.send(JSON.stringify(offerMsg));
     }
@@ -263,6 +272,7 @@ export class PeerTransferManager {
       speedBps: 0,
       status: 'transferring',
       isAesEncrypted: state.isAesEncrypted,
+      previewDataUrl: state.previewDataUrl,
     });
   }
 
@@ -488,6 +498,7 @@ export class PeerTransferManager {
           receivedBytes: 0,
           aesKey,
           isAesEncrypted: Boolean(aesKey),
+          previewDataUrl: msg.previewDataUrl,
           startedAt: Date.now(),
           accepted: false,
         };
@@ -506,6 +517,7 @@ export class PeerTransferManager {
           speedBps: 0,
           status: 'waiting-accept',
           isAesEncrypted: state.isAesEncrypted,
+          previewDataUrl: msg.previewDataUrl,
         });
         break;
       }
@@ -562,6 +574,7 @@ export class PeerTransferManager {
           speedBps: this.computeSpeed(inc.size, inc.startedAt),
           status: 'completed',
           isAesEncrypted: inc.isAesEncrypted,
+          previewDataUrl: inc.previewDataUrl,
           downloadUrl,
         });
         this.incoming.delete(msg.transferId);
@@ -627,6 +640,7 @@ export class PeerTransferManager {
         speedBps: this.computeSpeed(offset, state.startedAt),
         status: 'transferring',
         isAesEncrypted: state.isAesEncrypted,
+        previewDataUrl: state.previewDataUrl,
       });
     }
 
@@ -649,6 +663,7 @@ export class PeerTransferManager {
       speedBps: this.computeSpeed(state.file.size, state.startedAt),
       status: 'completed',
       isAesEncrypted: state.isAesEncrypted,
+      previewDataUrl: state.previewDataUrl,
     });
 
     this.outgoing.delete(state.transferId);
@@ -686,6 +701,7 @@ export class PeerTransferManager {
       speedBps: this.computeSpeed(inc.receivedBytes, inc.startedAt),
       status: 'transferring',
       isAesEncrypted: inc.isAesEncrypted,
+      previewDataUrl: inc.previewDataUrl,
     });
   }
 

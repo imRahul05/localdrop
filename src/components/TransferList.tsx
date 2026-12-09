@@ -1,6 +1,7 @@
 'use client';
 
-import { Check, Download, FileIcon, Lock, X } from 'lucide-react';
+import { useState } from 'react';
+import { Check, Download, Eye, FileIcon, Lock, X } from 'lucide-react';
 import type { FileTransferItem } from '@/lib/webrtc';
 
 interface TransferListProps {
@@ -29,7 +30,17 @@ export function TransferList({
   onAcceptAll,
   onDeclineAll,
 }: TransferListProps) {
+  const [revealedIds, setRevealedIds] = useState<string[]>([]);
+
   if (transfers.length === 0) return null;
+
+  function toggleReveal(transferId: string): void {
+    setRevealedIds((prev) =>
+      prev.includes(transferId)
+        ? prev.filter((id) => id !== transferId)
+        : [...prev, transferId],
+    );
+  }
 
   const pendingIncoming = transfers.filter(
     (item) => item.direction === 'receive' && item.status === 'waiting-accept',
@@ -117,9 +128,46 @@ export function TransferList({
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/[0.05] text-blue-400">
-                <FileIcon className="h-5 w-5" />
-              </div>
+              {item.previewDataUrl ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (item.direction === 'receive') {
+                      toggleReveal(item.transferId);
+                    }
+                  }}
+                  title={
+                    item.direction === 'receive'
+                      ? revealedIds.includes(item.transferId)
+                        ? 'Tap to blur preview'
+                        : 'Tap to reveal preview'
+                      : undefined
+                  }
+                  className="relative h-12 w-12 shrink-0 overflow-hidden rounded-xl bg-white/[0.05] ring-1 ring-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={item.previewDataUrl}
+                    alt={item.fileName}
+                    className={`h-full w-full object-cover transition-all duration-200 ${
+                      item.direction === 'receive' &&
+                      !revealedIds.includes(item.transferId)
+                        ? 'scale-110 blur-md brightness-75'
+                        : 'scale-100 blur-0'
+                    }`}
+                  />
+                  {item.direction === 'receive' &&
+                  !revealedIds.includes(item.transferId) ? (
+                    <span className="absolute inset-0 flex items-center justify-center bg-black/25 text-white">
+                      <Eye className="h-4 w-4 drop-shadow" />
+                    </span>
+                  ) : null}
+                </button>
+              ) : (
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-white/[0.05] text-blue-400">
+                  <FileIcon className="h-5 w-5" />
+                </div>
+              )}
               <div className="min-w-0">
                 <p className="truncate text-sm font-medium text-[#f3f5f8]">
                   {item.fileName}
