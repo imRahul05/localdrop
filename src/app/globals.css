@@ -1,0 +1,70 @@
+@import "tailwindcss";
+
+:root {
+  --background: #090b0e;
+  --foreground: #f3f5f8;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-sans), -apple-system, BlinkMacSystemFont, sans-serif;
+  overflow-x: hidden;
+}
+
+@keyframes radar-ping {
+  0% {
+    transform: scale(0.45);
+    opacity: 0.42;
+  }
+  75% {
+    opacity: 0.08;
+  }
+  100% {
+    transform: scale(1.25);
+    opacity: 0;
+  }
+}
+
+@keyframes float-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-radar-1 {
+  animation: radar-ping 4.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-radar-2 {
+  animation: radar-ping 4.2s cubic-bezier(0.22, 1, 0.36, 1) 1.4s infinite;
+}
+
+.animate-radar-3 {
+  animation: radar-ping 4.2s cubic-bezier(0.22, 1, 0.36, 1) 2.8s infinite;
+}
+
+.animate-float-in {
+  animation: float-in 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-radar-1,
+  .animate-radar-2,
+  .animate-radar-3,
+  .animate-float-in {
+    animation: none;
+  }
+}

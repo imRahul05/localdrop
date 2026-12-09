@@ -1,0 +1,471 @@
+'use client';
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Check,
+  KeyRound,
+  Laptop,
+  Pencil,
+  ShieldCheck,
+  Smartphone,
+  Tablet,
+  X,
+} from 'lucide-react';
+import { KeyPairingPanel } from '@/components/KeyPairingPanel';
+import { PeerCard } from '@/components/PeerCard';
+import { QrCodeBox } from '@/components/QrCodeBox';
+import { TransferList } from '@/components/TransferList';
+import {
+  detectDeviceProfile,
+  saveDeviceName,
+  type LocalDeviceProfile,
+} from '@/lib/device';
+import { PeerTransferManager, type FileTransferItem } from '@/lib/webrtc';
+import type {
+  ClientMessage,
+  PeerDevice,
+  ServerMessage,
+} from '@/types/signaling';
+
+type ConnectionStatus = 'connecting' | 'connected' | 'disconnected';
+
+const SSR_SAFE_PROFILE: LocalDeviceProfile = {
+  name: 'My Device',
+  deviceKind: 'desktop',
+  os: '',
+  browser: '',
+};
+
+function parseServerMessage(raw: string): ServerMessage | null {
+  try {
+    const parsed = JSON.parse(raw) as ServerMessage;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export default function HomePage() {
+  const [connectionStatus, setConnectionStatus] =
+    useState<ConnectionStatus>('connecting');
+  const [deviceProfile, setDeviceProfile] =
+    useState<LocalDeviceProfile>(SSR_SAFE_PROFILE);
+  const [isEditingName, setIsEditingName] = useState(false);
+  const [draftName, setDraftName] = useState('');
+  const [peers, setPeers] = useState<PeerDevice[]>([]);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [keyError, setKeyError] = useState<string | null>(null);
+  const [lanUrls, setLanUrls] = useState<string[]>([]);
+  const [showPhoneQr, setShowPhoneQr] = useState(false);
+  const [showKeyPanel, setShowKeyPanel] = useState(false);
+  const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
+  const [sendError, setSendError] = useState<string | null>(null);
+
+  const socketRef = useRef<WebSocket | null>(null);
+  const peersRef = useRef<PeerDevice[]>([]);
+  const activeKeyRef = useRef<string | null>(null);
+  const profileRef = useRef<LocalDeviceProfile>(SSR_SAFE_PROFILE);
+  const managerRef = useRef<PeerTransferManager | null>(null);
+
+  const sendWsMessage = useCallback((msg: ClientMessage) => {
+    const socket = socketRef.current;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify(msg));
+    }
+  }, []);
+
+  const upsertTransfer = useCallback((updated: FileTransferItem) => {
+    setTransfers((prev) => {
+      const idx = prev.findIndex(
+        (item) => item.transferId === updated.transferId,
+      );
+      if (idx === -1) {
+        return [updated, ...prev];
+      }
+      const next = [...prev];
+      next[idx] = updated;
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const detected = detectDeviceProfile();
+    profileRef.current = detected;
+
+    const manager = new PeerTransferManager({
+      sendSignal: (payload) => sendWsMessage(payload),
+      getPeerName: (peerId) => {
+        const match = peersRef.current.find((p) => p.id === peerId);
+        return match ? match.name : 'Peer Device';
+      },
+      getPairingPassphrase: () => activeKeyRef.current,
+      onTransferUpdate: upsertTransfer,
+    });
+    managerRef.current = manager;
+
+    let reconnectTimer: number | null = null;
+    let isUnmounted = false;
+
+    function connect(): void {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/ws`;
+      const ws = new WebSocket(wsUrl);
+      socketRef.current = ws;
+
+      ws.onopen = () => {
+        setConnectionStatus('connected');
+        setDeviceProfile(profileRef.current);
+        ws.send(
+          JSON.stringify({
+            type: 'register',
+            name: profileRef.current.name,
+            deviceKind: profileRef.current.deviceKind,
+            os: profileRef.current.os,
+            browser: profileRef.current.browser,
+          } satisfies ClientMessage),
+        );
+
+        const urlParams = new URLSearchParams(window.location.search);
+        const keyFromUrl = urlParams.get('key');
+        if (keyFromUrl) {
+          setShowKeyPanel(true);
+          ws.send(
+            JSON.stringify({
+              type: 'join-key',
+              key: keyFromUrl,
+            } satisfies ClientMessage),
+          );
+        }
+      };
+
+      ws.onmessage = (event) => {
+        if (typeof event.data !== 'string') return;
+        const msg = parseServerMessage(event.data);
+        if (!msg) return;
+
+        switch (msg.type) {
+          case 'registered': {
+            setLanUrls(msg.lanUrls);
+            break;
+          }
+          case 'peers': {
+            peersRef.current = msg.peers;
+            setPeers(msg.peers);
+            break;
+          }
+          case 'key-created': {
+            activeKeyRef.current = msg.key;
+            setActiveKey(msg.key);
+            setKeyError(null);
+            break;
+          }
+          case 'key-joined': {
+            activeKeyRef.current = msg.key;
+            setActiveKey(msg.key);
+            setKeyError(null);
+            peersRef.current = msg.peers;
+            setPeers(msg.peers);
+            break;
+          }
+          case 'key-error': {
+            setKeyError(msg.message);
+            break;
+          }
+          case 'signal': {
+            void manager.handleSignal(msg);
+            break;
+          }
+        }
+      };
+
+      ws.onclose = () => {
+        setConnectionStatus('disconnected');
+        if (!isUnmounted) {
+          reconnectTimer = window.setTimeout(connect, 2500);
+        }
+      };
+    }
+
+    connect();
+
+    return () => {
+      isUnmounted = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      manager.closeAll();
+      socketRef.current?.close();
+    };
+  }, [sendWsMessage, upsertTransfer]);
+
+  function handleSaveName(): void {
+    const trimmed = draftName.trim().slice(0, 40);
+    if (trimmed) {
+      saveDeviceName(trimmed);
+      const updated = { ...deviceProfile, name: trimmed };
+      profileRef.current = updated;
+      setDeviceProfile(updated);
+      sendWsMessage({ type: 'rename', name: trimmed });
+    }
+    setIsEditingName(false);
+  }
+
+  async function handleSendFiles(peerId: string, files: File[]): Promise<void> {
+    if (!managerRef.current) return;
+    setSendError(null);
+    try {
+      await managerRef.current.sendFilesToPeer(peerId, files);
+    } catch (error) {
+      setSendError(
+        error instanceof Error ? error.message : 'Failed to send files.',
+      );
+    }
+  }
+
+  function handleCreateKey(): void {
+    setKeyError(null);
+    sendWsMessage({ type: 'create-key' });
+  }
+
+  function handleJoinKey(key: string): void {
+    setKeyError(null);
+    sendWsMessage({ type: 'join-key', key });
+  }
+
+  function handleLeaveKey(): void {
+    activeKeyRef.current = null;
+    setActiveKey(null);
+    setKeyError(null);
+    sendWsMessage({ type: 'leave-key' });
+  }
+
+  function getActiveProgressForPeer(peerId: string): number | undefined {
+    const active = transfers.find(
+      (t) => t.peerId === peerId && t.status === 'transferring',
+    );
+    return active?.progress;
+  }
+
+  const primaryLanUrl = lanUrls[0] ?? '';
+  const SelfIcon =
+    deviceProfile.deviceKind === 'mobile'
+      ? Smartphone
+      : deviceProfile.deviceKind === 'tablet'
+        ? Tablet
+        : Laptop;
+
+  return (
+    <div className="relative flex min-h-screen flex-col justify-between overflow-hidden bg-[#090b0e] text-[#f3f5f8]">
+      {/* Subtle Ambient Glow */}
+      <div className="pointer-events-none absolute left-1/2 top-1/2 h-[540px] w-[540px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-blue-500/[0.06] blur-[120px]" />
+
+      {/* Minimal Header */}
+      <header className="relative z-10 mx-auto flex w-full max-w-4xl items-center justify-between px-5 py-5">
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                connectionStatus === 'connected'
+                  ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
+                  : connectionStatus === 'connecting'
+                    ? 'animate-pulse bg-amber-400'
+                    : 'bg-rose-400'
+              }`}
+            />
+            <span className="text-base font-semibold tracking-tight text-white">
+              LocalDrop
+            </span>
+          </div>
+          <span className="hidden items-center gap-1 rounded-full border border-white/10 bg-white/[0.03] px-2.5 py-0.5 text-[11px] text-[#8b95a5] sm:inline-flex">
+            <ShieldCheck className="h-3 w-3 text-emerald-400" />
+            P2P Encrypted
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {primaryLanUrl ? (
+            <button
+              type="button"
+              onClick={() => {
+                setShowPhoneQr((prev) => !prev);
+                setShowKeyPanel(false);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                showPhoneQr
+                  ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
+                  : 'border-white/10 bg-white/[0.04] text-[#f3f5f8] hover:bg-white/[0.08]'
+              }`}
+            >
+              <Smartphone className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Phone QR</span>
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowKeyPanel((prev) => !prev);
+              setShowPhoneQr(false);
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+              showKeyPanel || activeKey
+                ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
+                : 'border-white/10 bg-white/[0.04] text-[#f3f5f8] hover:bg-white/[0.08]'
+            }`}
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            <span>{activeKey ? activeKey : 'Remote Key'}</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Center Discovery Stage */}
+      <main className="relative z-10 mx-auto flex w-full max-w-4xl flex-1 flex-col items-center justify-center gap-8 px-5 py-6">
+        {/* Optional Drawer: Phone QR */}
+        {showPhoneQr && primaryLanUrl ? (
+          <div className="animate-float-in flex w-full max-w-xl flex-col items-center justify-between gap-4 rounded-2xl border border-white/10 bg-[#12161c] p-5 sm:flex-row">
+            <div className="space-y-1.5 text-center sm:text-left">
+              <div className="flex items-center justify-center gap-2 sm:justify-start">
+                <h2 className="text-sm font-semibold text-white">
+                  Open on your phone or tablet
+                </h2>
+              </div>
+              <p className="text-xs text-[#8b95a5]">
+                Connect to the same Wi-Fi, then scan or visit:
+              </p>
+              <p className="font-mono text-sm font-medium text-blue-400">
+                {primaryLanUrl}
+              </p>
+            </div>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowPhoneQr(false)}
+                aria-label="Close QR"
+                className="absolute -right-2 -top-2 flex h-6 w-6 items-center justify-center rounded-full bg-[#1e242d] text-[#8b95a5] ring-1 ring-white/10 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+              <QrCodeBox value={primaryLanUrl} size={120} />
+            </div>
+          </div>
+        ) : null}
+
+        {/* Optional Drawer: Remote Key Pairing */}
+        {showKeyPanel ? (
+          <div className="w-full max-w-xl">
+            <KeyPairingPanel
+              activeKey={activeKey}
+              keyError={keyError}
+              onCreateKey={handleCreateKey}
+              onJoinKey={handleJoinKey}
+              onLeaveKey={handleLeaveKey}
+            />
+          </div>
+        ) : null}
+
+        {/* Radar Field */}
+        <div className="relative flex w-full flex-col items-center justify-center py-6">
+          {/* Concentric Radar Rings */}
+          <div className="pointer-events-none absolute left-1/2 top-1/2 flex h-[320px] w-[320px] -translate-x-1/2 -translate-y-1/2 items-center justify-center sm:h-[420px] sm:w-[420px]">
+            <div className="animate-radar-1 absolute inset-0 rounded-full border border-blue-400/20" />
+            <div className="animate-radar-2 absolute inset-0 rounded-full border border-blue-400/20" />
+            <div className="animate-radar-3 absolute inset-0 rounded-full border border-blue-400/20" />
+            <div className="absolute h-48 w-48 rounded-full border border-white/[0.04] sm:h-60 sm:w-60" />
+            <div className="absolute h-72 w-72 rounded-full border border-white/[0.03] sm:h-96 sm:w-96" />
+          </div>
+
+          {/* Discovered Peers */}
+          {peers.length > 0 ? (
+            <div className="relative z-10 mb-8 flex flex-wrap items-center justify-center gap-6 sm:gap-10">
+              {peers.map((peer) => (
+                <PeerCard
+                  key={peer.id}
+                  peer={peer}
+                  activeProgress={getActiveProgressForPeer(peer.id)}
+                  onSendFiles={(id, files) => void handleSendFiles(id, files)}
+                />
+              ))}
+            </div>
+          ) : null}
+
+          {/* Central Self Node */}
+          <div className="relative z-10 flex flex-col items-center gap-3">
+            <div className="flex h-16 w-16 items-center justify-center rounded-full bg-blue-500/15 text-blue-400 ring-1 ring-blue-400/40 shadow-[0_0_40px_rgba(59,130,246,0.2)]">
+              <SelfIcon className="h-7 w-7" />
+            </div>
+
+            <div className="flex flex-col items-center gap-1">
+              {isEditingName ? (
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    handleSaveName();
+                  }}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    type="text"
+                    value={draftName}
+                    onChange={(event) => setDraftName(event.target.value)}
+                    maxLength={40}
+                    autoFocus
+                    className="rounded-full border border-blue-500 bg-[#12161c] px-3 py-1 text-center text-xs font-medium text-white focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    aria-label="Save device name"
+                    className="flex h-6 w-6 items-center justify-center rounded-full bg-blue-500 text-white hover:bg-blue-400"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                  </button>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftName(deviceProfile.name);
+                    setIsEditingName(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-sm font-medium text-[#f3f5f8] transition-colors hover:bg-white/[0.06]"
+                >
+                  <span>{deviceProfile.name}</span>
+                  <Pencil className="h-3 w-3 text-[#8b95a5]" />
+                </button>
+              )}
+
+              <p className="text-center text-xs text-[#8b95a5]">
+                {peers.length > 0
+                  ? 'Tap or drop files onto any device above'
+                  : 'Waiting for nearby devices on your Wi-Fi'}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {sendError ? (
+          <div className="w-full max-w-xl rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-300">
+            {sendError}
+          </div>
+        ) : null}
+
+        {/* Transfers Dock */}
+        <div className="w-full max-w-xl">
+          <TransferList
+            transfers={transfers}
+            onAccept={(id) => managerRef.current?.acceptIncomingTransfer(id)}
+            onDecline={(id) => managerRef.current?.declineIncomingTransfer(id)}
+          />
+        </div>
+      </main>
+
+      {/* Quiet Footer */}
+      <footer className="relative z-10 mx-auto flex w-full max-w-4xl items-center justify-center px-5 py-4 text-[11px] text-[#8b95a5]/70">
+        Direct device-to-device transfer. No files touch the server.
+      </footer>
+    </div>
+  );
+}

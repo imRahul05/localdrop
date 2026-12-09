@@ -1,0 +1,134 @@
+'use client';
+
+import { Check, Download, FileIcon, Lock, X } from 'lucide-react';
+import type { FileTransferItem } from '@/lib/webrtc';
+
+interface TransferListProps {
+  transfers: FileTransferItem[];
+  onAccept: (transferId: string) => void;
+  onDecline: (transferId: string) => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes === 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const idx = Math.min(
+    units.length - 1,
+    Math.floor(Math.log(bytes) / Math.log(1024)),
+  );
+  const val = bytes / Math.pow(1024, idx);
+  return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export function TransferList({
+  transfers,
+  onAccept,
+  onDecline,
+}: TransferListProps) {
+  if (transfers.length === 0) return null;
+
+  return (
+    <section className="animate-float-in w-full space-y-2">
+      {transfers.map((item) => (
+        <div
+          key={item.transferId}
+          className="rounded-2xl border border-white/10 bg-[#12161c]/95 p-4 shadow-2xl shadow-black/40 backdrop-blur-md"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/[0.05] text-blue-400">
+                <FileIcon className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="truncate text-sm font-medium text-[#f3f5f8]">
+                  {item.fileName}
+                </p>
+                <div className="mt-0.5 flex items-center gap-2 text-xs text-[#8b95a5]">
+                  <span>{formatBytes(item.fileSize)}</span>
+                  <span>
+                    {item.direction === 'send' ? 'to' : 'from'} {item.peerName}
+                  </span>
+                  {item.isAesEncrypted ? (
+                    <Lock className="h-3 w-3 text-emerald-400" />
+                  ) : null}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2">
+              {item.status === 'waiting-accept' &&
+              item.direction === 'receive' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onDecline(item.transferId)}
+                    className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-[#f3f5f8] transition-colors hover:bg-white/[0.08]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    Decline
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onAccept(item.transferId)}
+                    className="inline-flex items-center gap-1 rounded-full bg-blue-500 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-400"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    Accept
+                  </button>
+                </>
+              ) : null}
+
+              {item.status === 'waiting-accept' &&
+              item.direction === 'send' ? (
+                <span className="text-xs text-[#8b95a5]">
+                  Waiting for {item.peerName}...
+                </span>
+              ) : null}
+
+              {item.status === 'transferring' ? (
+                <span className="font-mono text-xs text-blue-400">
+                  {item.progress}% ({formatBytes(item.speedBps)}/s)
+                </span>
+              ) : null}
+
+              {item.status === 'completed' && item.downloadUrl ? (
+                <a
+                  href={item.downloadUrl}
+                  download={item.fileName}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Save
+                </a>
+              ) : null}
+
+              {item.status === 'completed' && !item.downloadUrl ? (
+                <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400">
+                  <Check className="h-3.5 w-3.5" />
+                  Sent
+                </span>
+              ) : null}
+
+              {item.status === 'declined' ? (
+                <span className="text-xs text-[#8b95a5]">Declined</span>
+              ) : null}
+            </div>
+          </div>
+
+          {item.status === 'transferring' || item.status === 'completed' ? (
+            <div className="mt-3 h-1 w-full overflow-hidden rounded-full bg-white/[0.06]">
+              <div
+                className={`h-full transition-all duration-150 ${
+                  item.status === 'completed'
+                    ? 'bg-emerald-500'
+                    : 'bg-blue-500'
+                }`}
+                style={{ width: `${item.progress}%` }}
+              />
+            </div>
+          ) : null}
+        </div>
+      ))}
+    </section>
+  );
+}
