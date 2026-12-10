@@ -34,20 +34,20 @@ interface Point {
 }
 
 function getPeerCoordinates(index: number, total: number): Point {
-  if (total === 1) return { x: 50, y: 17 };
+  if (total === 1) return { x: 50, y: 20 };
   if (total === 2) {
-    return index === 0 ? { x: 22, y: 26 } : { x: 78, y: 26 };
+    return index === 0 ? { x: 24, y: 26 } : { x: 76, y: 26 };
   }
   if (total === 3) {
     const presets: Point[] = [
-      { x: 18, y: 23 },
-      { x: 83, y: 39 },
-      { x: 29, y: 82 },
+      { x: 20, y: 25 },
+      { x: 80, y: 38 },
+      { x: 30, y: 78 },
     ];
     return presets[index];
   }
   const angle = (Math.PI * 2 * index) / total - Math.PI / 2;
-  const radius = 36;
+  const radius = 33;
   return {
     x: Math.round(50 + radius * Math.cos(angle)),
     y: Math.round(50 + radius * Math.sin(angle)),
@@ -108,7 +108,7 @@ export function RadarStage({
   }
 
   return (
-    <div className="relative aspect-square w-full max-w-[330px] shrink-0 sm:max-w-[440px] lg:max-w-[540px]">
+    <div className="relative my-3 aspect-square w-full max-w-[320px] shrink-0 sm:my-0 sm:max-w-[440px] lg:max-w-[540px]">
       {/* Concentric Rings */}
       <div
         className="pointer-events-none absolute inset-0 rounded-full border"
