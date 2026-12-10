@@ -20,6 +20,8 @@ interface ConnectedClient {
   deviceKind: DeviceKind;
   os: string;
   browser: string;
+  isAlive: boolean;
+  failedKeyAttempts: number[];
 }
 
 interface KeyRoom {
@@ -32,6 +34,9 @@ const dev = process.env.NODE_ENV !== 'production';
 const hostname = process.env.HOST ?? '0.0.0.0';
 const port = Number.parseInt(process.env.PORT ?? '3000', 10);
 const KEY_TTL_MS = 30 * 60 * 1000;
+const HEARTBEAT_INTERVAL_MS = 25_000;
+const KEY_RATE_WINDOW_MS = 60_000;
+const MAX_KEY_FAILS_PER_MIN = 5;
 
 const clients = new Map<string, ConnectedClient>();
 const keyRooms = new Map<string, KeyRoom>();
@@ -161,12 +166,37 @@ function getVisiblePeersFor(viewer: ConnectedClient): PeerDevice[] {
   return Array.from(visible.values());
 }
 
-function broadcastPeersToGroup(lanGroup: string): void {
-  for (const client of clients.values()) {
-    if (client.lanGroup === lanGroup) {
-      sendJson(client.socket, {
-        type: 'peers',
-        peers: getVisiblePeersFor(client),
+function notifyPeerJoinedLan(joined: ConnectedClient): void {
+  const peer = toPeerDevice(joined, 'lan');
+  for (const other of clients.values()) {
+    if (other.id === joined.id) continue;
+    if (other.lanGroup === joined.lanGroup) {
+      sendJson(other.socket, { type: 'peer-joined', peer });
+    }
+  }
+}
+
+function notifyPeerLeftLan(departedId: string, lanGroup: string): void {
+  for (const other of clients.values()) {
+    if (other.id === departedId) continue;
+    if (other.lanGroup === lanGroup) {
+      sendJson(other.socket, { type: 'peer-left', peerId: departedId });
+    }
+  }
+}
+
+function notifyPeerUpdated(updated: ConnectedClient): void {
+  for (const other of clients.values()) {
+    if (other.id === updated.id) continue;
+    if (updated.keyRoom && other.keyRoom === updated.keyRoom) {
+      sendJson(other.socket, {
+        type: 'peer-joined',
+        peer: toPeerDevice(updated, 'key'),
+      });
+    } else if (other.lanGroup === updated.lanGroup) {
+      sendJson(other.socket, {
+        type: 'peer-joined',
+        peer: toPeerDevice(updated, 'lan'),
       });
     }
   }
@@ -224,6 +254,18 @@ function canSignalPeer(sender: ConnectedClient, target: ConnectedClient): boolea
   return false;
 }
 
+function isKeyRateLimited(client: ConnectedClient): boolean {
+  const cutoff = Date.now() - KEY_RATE_WINDOW_MS;
+  client.failedKeyAttempts = client.failedKeyAttempts.filter(
+    (ts) => ts > cutoff,
+  );
+  return client.failedKeyAttempts.length >= MAX_KEY_FAILS_PER_MIN;
+}
+
+function recordFailedKeyAttempt(client: ConnectedClient): void {
+  client.failedKeyAttempts.push(Date.now());
+}
+
 function parseClientMessage(raw: string): ClientMessage | null {
   try {
     const parsed = JSON.parse(raw) as ClientMessage;
@@ -254,16 +296,17 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
           iceServers,
         });
       });
-      broadcastPeersToGroup(client.lanGroup);
+      sendJson(client.socket, {
+        type: 'peers',
+        peers: getVisiblePeersFor(client),
+      });
+      notifyPeerJoinedLan(client);
       break;
     }
 
     case 'rename': {
       client.name = msg.name.slice(0, 40) || client.name;
-      broadcastPeersToGroup(client.lanGroup);
-      if (client.keyRoom) {
-        broadcastPeersToRoom(client.keyRoom);
-      }
+      notifyPeerUpdated(client);
       break;
     }
 
@@ -291,8 +334,17 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
     }
 
     case 'join-key': {
+      if (isKeyRateLimited(client)) {
+        sendJson(client.socket, {
+          type: 'key-error',
+          message: 'Too many invalid attempts. Please wait a minute.',
+        });
+        return;
+      }
+
       const normalized = normalizeKeyCode(msg.key);
       if (!normalized) {
+        recordFailedKeyAttempt(client);
         sendJson(client.socket, {
           type: 'key-error',
           message: 'Enter a valid 6-digit pairing key.',
@@ -303,6 +355,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
       const room = keyRooms.get(normalized);
       if (!room || room.expiresAt < Date.now()) {
         if (room) keyRooms.delete(normalized);
+        recordFailedKeyAttempt(client);
         sendJson(client.socket, {
           type: 'key-error',
           message: 'Pairing key not found or expired.',
@@ -347,29 +400,6 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
   }
 }
 
-setInterval(() => {
-  const now = Date.now();
-  for (const [code, room] of keyRooms.entries()) {
-    if (room.expiresAt < now) {
-      for (const memberId of room.memberIds) {
-        const member = clients.get(memberId);
-        if (member && member.keyRoom === code) {
-          member.keyRoom = null;
-          sendJson(member.socket, {
-            type: 'key-error',
-            message: 'Pairing key expired.',
-          });
-          sendJson(member.socket, {
-            type: 'peers',
-            peers: getVisiblePeersFor(member),
-          });
-        }
-      }
-      keyRooms.delete(code);
-    }
-  }
-}, 60_000);
-
 async function bootstrap(): Promise<void> {
   const app = next({ dev, hostname, port });
   const handle = app.getRequestHandler();
@@ -377,6 +407,11 @@ async function bootstrap(): Promise<void> {
   const upgradeHandler = app.getUpgradeHandler();
 
   const server = createServer((req, res) => {
+    if (req.url === '/healthz') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', clients: clients.size }));
+      return;
+    }
     void handle(req, res);
   });
 
@@ -395,11 +430,18 @@ async function bootstrap(): Promise<void> {
       deviceKind: 'desktop',
       os: 'Unknown',
       browser: 'Browser',
+      isAlive: true,
+      failedKeyAttempts: [],
     };
 
     clients.set(id, client);
 
+    socket.on('pong', () => {
+      client.isAlive = true;
+    });
+
     socket.on('message', (data) => {
+      client.isAlive = true;
       handleClientMessage(client, data.toString());
     });
 
@@ -407,9 +449,43 @@ async function bootstrap(): Promise<void> {
       const group = client.lanGroup;
       leaveCurrentKeyRoom(client);
       clients.delete(id);
-      broadcastPeersToGroup(group);
+      notifyPeerLeftLan(id, group);
     });
   });
+
+  const heartbeatTimer = setInterval(() => {
+    for (const client of clients.values()) {
+      if (!client.isAlive) {
+        client.socket.terminate();
+        continue;
+      }
+      client.isAlive = false;
+      client.socket.ping();
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+
+  const expiryTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [code, room] of keyRooms.entries()) {
+      if (room.expiresAt < now) {
+        for (const memberId of room.memberIds) {
+          const member = clients.get(memberId);
+          if (member && member.keyRoom === code) {
+            member.keyRoom = null;
+            sendJson(member.socket, {
+              type: 'key-error',
+              message: 'Pairing key expired.',
+            });
+            sendJson(member.socket, {
+              type: 'peers',
+              peers: getVisiblePeersFor(member),
+            });
+          }
+        }
+        keyRooms.delete(code);
+      }
+    }
+  }, 60_000);
 
   server.on('upgrade', (req, socket, head) => {
     const pathname = (req.url ?? '').split('?')[0];
@@ -421,6 +497,22 @@ async function bootstrap(): Promise<void> {
     }
     void upgradeHandler(req, socket, head);
   });
+
+  function shutdown(): void {
+    clearInterval(heartbeatTimer);
+    clearInterval(expiryTimer);
+    for (const client of clients.values()) {
+      client.socket.close(1001, 'Server restarting');
+    }
+    wss.close(() => {
+      server.close(() => {
+        process.exit(0);
+      });
+    });
+  }
+
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 
   server.listen(port, hostname, () => {
     const lanUrls = getLanUrls(port);

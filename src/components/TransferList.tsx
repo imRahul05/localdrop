@@ -12,6 +12,7 @@ import {
   Lock,
   MessageSquareText,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { FileTransferItem } from '@/lib/webrtc';
@@ -23,6 +24,7 @@ interface TransferListProps {
   onCancel: (transferId: string) => void;
   onAcceptAll: (transferIds: string[]) => void;
   onDeclineAll: (transferIds: string[]) => void;
+  onClearFinished: () => void;
   onOpenMiniGame?: () => void;
 }
 
@@ -57,6 +59,7 @@ export function TransferList({
   onCancel,
   onAcceptAll,
   onDeclineAll,
+  onClearFinished,
   onOpenMiniGame,
 }: TransferListProps) {
   const [revealedIds, setRevealedIds] = useState<string[]>([]);
@@ -66,6 +69,13 @@ export function TransferList({
 
   const hasActiveTransfer = transfers.some(
     (item) => item.status === 'transferring',
+  );
+  const hasFinishedItems = transfers.some(
+    (item) =>
+      item.status === 'completed' ||
+      item.status === 'declined' ||
+      item.status === 'cancelled' ||
+      item.status === 'error',
   );
 
   const pendingIncoming = transfers.filter(
@@ -138,14 +148,18 @@ export function TransferList({
         </div>
       ) : null}
 
-      {pendingIncoming.length >= 2 || completedDownloads.length >= 2 ? (
+      {pendingIncoming.length >= 2 ||
+      completedDownloads.length >= 2 ||
+      hasFinishedItems ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-[20px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 shadow-sm">
           <span className="text-xs font-medium text-[var(--text-muted)]">
             {pendingIncoming.length >= 2
               ? `${pendingIncoming.length} incoming files (${formatBytes(
                   pendingIncoming.reduce((sum, item) => sum + item.fileSize, 0),
                 )})`
-              : `${completedDownloads.length} files ready to save`}
+              : completedDownloads.length >= 2
+                ? `${completedDownloads.length} files ready to save`
+                : 'Transfer history'}
           </span>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -156,7 +170,7 @@ export function TransferList({
                   onClick={() =>
                     onDeclineAll(pendingIncoming.map((item) => item.transferId))
                   }
-                  className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-[#f3f5f8] transition-colors hover:bg-white/[0.08]"
+                  className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-white/[0.08]"
                 >
                   <X className="h-3.5 w-3.5" />
                   Decline All
@@ -182,6 +196,17 @@ export function TransferList({
               >
                 <Download className="h-3.5 w-3.5" />
                 Save All ({completedDownloads.length})
+              </button>
+            ) : null}
+
+            {hasFinishedItems ? (
+              <button
+                type="button"
+                onClick={onClearFinished}
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+              >
+                <Trash2 className="h-3 w-3" />
+                Clear
               </button>
             ) : null}
           </div>

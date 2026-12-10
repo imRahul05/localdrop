@@ -23,6 +23,7 @@ import {
   saveDeviceName,
   type LocalDeviceProfile,
 } from '@/lib/device';
+import { cleanupStaleOpfsFiles } from '@/lib/opfs';
 import {
   buildTrustedKey,
   loadTrustedKeys,
@@ -149,6 +150,8 @@ export default function HomePage() {
       void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
     }
 
+    void cleanupStaleOpfsFiles();
+
     const savedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
     if (savedTheme === 'light') {
       document.documentElement.classList.add('light');
@@ -227,6 +230,28 @@ export default function HomePage() {
           case 'peers': {
             peersRef.current = msg.peers;
             setPeers(msg.peers);
+            break;
+          }
+          case 'peer-joined': {
+            const exists = peersRef.current.some(
+              (item) => item.id === msg.peer.id,
+            );
+            const nextPeers = exists
+              ? peersRef.current.map((item) =>
+                  item.id === msg.peer.id ? msg.peer : item,
+                )
+              : [...peersRef.current, msg.peer];
+            peersRef.current = nextPeers;
+            setPeers(nextPeers);
+            break;
+          }
+          case 'peer-left': {
+            const nextPeers = peersRef.current.filter(
+              (item) => item.id !== msg.peerId,
+            );
+            peersRef.current = nextPeers;
+            setPeers(nextPeers);
+            manager.closePeer(msg.peerId);
             break;
           }
           case 'key-created': {
@@ -410,6 +435,27 @@ export default function HomePage() {
   function handleJoinKey(key: string): void {
     setKeyError(null);
     sendWsMessage({ type: 'join-key', key });
+  }
+
+  function handleClearFinishedTransfers(): void {
+    setTransfers((prev) => {
+      const remaining: FileTransferItem[] = [];
+      for (const item of prev) {
+        const isFinished =
+          item.status === 'completed' ||
+          item.status === 'declined' ||
+          item.status === 'cancelled' ||
+          item.status === 'error';
+        if (isFinished) {
+          if (item.downloadUrl) {
+            URL.revokeObjectURL(item.downloadUrl);
+          }
+        } else {
+          remaining.push(item);
+        }
+      }
+      return remaining;
+    });
   }
 
   function handleLeaveKey(): void {
@@ -714,6 +760,7 @@ export default function HomePage() {
             onCancel={(id) => managerRef.current?.cancelTransfer(id)}
             onAcceptAll={(ids) => managerRef.current?.acceptManyIncoming(ids)}
             onDeclineAll={(ids) => managerRef.current?.declineManyIncoming(ids)}
+            onClearFinished={handleClearFinishedTransfers}
             onOpenMiniGame={() => setShowMiniGame(true)}
           />
         </aside>
