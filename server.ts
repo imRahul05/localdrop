@@ -3,6 +3,7 @@ import { networkInterfaces } from 'node:os';
 import { randomInt, randomUUID } from 'node:crypto';
 import next from 'next';
 import { WebSocket, WebSocketServer } from 'ws';
+import { resolveIceServers } from './src/lib/turn-adapter';
 import type {
   ClientMessage,
   DeviceKind,
@@ -213,10 +214,13 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
       client.deviceKind = msg.deviceKind;
       client.os = msg.os.slice(0, 24);
       client.browser = msg.browser.slice(0, 24);
-      sendJson(client.socket, {
-        type: 'registered',
-        peerId: client.id,
-        lanUrls: getLanUrls(port),
+      void resolveIceServers().then((iceServers) => {
+        sendJson(client.socket, {
+          type: 'registered',
+          peerId: client.id,
+          lanUrls: getLanUrls(port),
+          iceServers,
+        });
       });
       broadcastPeersToGroup(client.lanGroup);
       break;

@@ -16,6 +16,16 @@ export const metadata: Metadata = {
   title: "LocalDrop — Private P2P File Sharing",
   description:
     "Share files directly across your Wi-Fi or anywhere with a pairing key. Zero tracking, zero cloud storage, end-to-end encrypted.",
+  manifest: "/manifest.json",
+  icons: {
+    icon: "/icon.svg",
+    apple: "/icon.svg",
+  },
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: "black-translucent",
+    title: "LocalDrop",
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

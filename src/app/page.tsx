@@ -7,6 +7,7 @@ import {
   Gamepad2,
   KeyRound,
   Laptop,
+  MessageSquareText,
   Pencil,
   Send,
   ShieldCheck,
@@ -25,6 +26,11 @@ import {
   saveDeviceName,
   type LocalDeviceProfile,
 } from '@/lib/device';
+import {
+  buildTrustedKey,
+  loadTrustedKeys,
+  saveTrustedKeys,
+} from '@/lib/trusted';
 import { PeerTransferManager, type FileTransferItem } from '@/lib/webrtc';
 import type {
   ClientMessage,
@@ -67,13 +73,17 @@ export default function HomePage() {
   const [showPhoneQr, setShowPhoneQr] = useState(false);
   const [showKeyPanel, setShowKeyPanel] = useState(false);
   const [showMiniGame, setShowMiniGame] = useState(false);
+  const [showTextPanel, setShowTextPanel] = useState(false);
+  const [draftText, setDraftText] = useState('');
   const [isMultiSelect, setIsMultiSelect] = useState(false);
   const [selectedPeerIds, setSelectedPeerIds] = useState<string[]>([]);
+  const [trustedKeys, setTrustedKeys] = useState<string[]>([]);
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [sendError, setSendError] = useState<string | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
   const peersRef = useRef<PeerDevice[]>([]);
+  const trustedKeysRef = useRef<string[]>([]);
   const activeKeyRef = useRef<string | null>(null);
   const profileRef = useRef<LocalDeviceProfile>(SSR_SAFE_PROFILE);
   const managerRef = useRef<PeerTransferManager | null>(null);
@@ -88,6 +98,22 @@ export default function HomePage() {
   }, []);
 
   const upsertTransfer = useCallback((updated: FileTransferItem) => {
+    if (
+      updated.itemKind === 'file' &&
+      updated.direction === 'receive' &&
+      updated.status === 'waiting-accept'
+    ) {
+      const senderPeer = peersRef.current.find((p) => p.id === updated.peerId);
+      if (
+        senderPeer &&
+        trustedKeysRef.current.includes(buildTrustedKey(senderPeer))
+      ) {
+        window.setTimeout(() => {
+          managerRef.current?.acceptIncomingTransfer(updated.transferId);
+        }, 0);
+      }
+    }
+
     setTransfers((prev) => {
       const idx = prev.findIndex(
         (item) => item.transferId === updated.transferId,
@@ -116,6 +142,10 @@ export default function HomePage() {
     });
     managerRef.current = manager;
 
+    if ('serviceWorker' in navigator) {
+      void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+    }
+
     let reconnectTimer: number | null = null;
     let isUnmounted = false;
 
@@ -128,6 +158,9 @@ export default function HomePage() {
       ws.onopen = () => {
         setConnectionStatus('connected');
         setDeviceProfile(profileRef.current);
+        const storedTrusted = loadTrustedKeys();
+        trustedKeysRef.current = storedTrusted;
+        setTrustedKeys(storedTrusted);
         ws.send(
           JSON.stringify({
             type: 'register',
@@ -149,6 +182,16 @@ export default function HomePage() {
             } satisfies ClientMessage),
           );
         }
+
+        const sharedParts = [
+          urlParams.get('title'),
+          urlParams.get('text'),
+          urlParams.get('url'),
+        ].filter((part): part is string => Boolean(part && part.trim()));
+        if (sharedParts.length > 0) {
+          setDraftText(sharedParts.join('\n'));
+          setShowTextPanel(true);
+        }
       };
 
       ws.onmessage = (event) => {
@@ -159,6 +202,7 @@ export default function HomePage() {
         switch (msg.type) {
           case 'registered': {
             setLanUrls(msg.lanUrls);
+            manager.updateIceServers(msg.iceServers);
             break;
           }
           case 'peers': {
@@ -243,6 +287,16 @@ export default function HomePage() {
     );
   }
 
+  function handleToggleTrustPeer(peer: PeerDevice): void {
+    const key = buildTrustedKey(peer);
+    const next = trustedKeysRef.current.includes(key)
+      ? trustedKeysRef.current.filter((item) => item !== key)
+      : [...trustedKeysRef.current, key];
+    trustedKeysRef.current = next;
+    setTrustedKeys(next);
+    saveTrustedKeys(next);
+  }
+
   function openMultiFilePicker(targetIds: string[]): void {
     if (targetIds.length === 0) return;
     broadcastTargetsRef.current = targetIds;
@@ -268,6 +322,30 @@ export default function HomePage() {
         error instanceof Error
           ? error.message
           : 'Failed to send files to selected devices.',
+      );
+    }
+  }
+
+  async function handleSendText(
+    event: React.FormEvent<HTMLFormElement>,
+  ): Promise<void> {
+    event.preventDefault();
+    const targetIds =
+      validSelectedIds.length > 0
+        ? validSelectedIds
+        : peers.map((peer) => peer.id);
+    if (!draftText.trim() || targetIds.length === 0 || !managerRef.current) {
+      return;
+    }
+
+    setSendError(null);
+    try {
+      await managerRef.current.sendTextToPeers(targetIds, draftText);
+      setDraftText('');
+      setShowTextPanel(false);
+    } catch (error) {
+      setSendError(
+        error instanceof Error ? error.message : 'Failed to send text.',
       );
     }
   }
@@ -360,9 +438,28 @@ export default function HomePage() {
           <button
             type="button"
             onClick={() => {
+              setShowTextPanel((prev) => !prev);
+              setShowPhoneQr(false);
+              setShowKeyPanel(false);
+              setShowMiniGame(false);
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+              showTextPanel
+                ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
+                : 'border-white/10 bg-white/[0.04] text-[#f3f5f8] hover:bg-white/[0.08]'
+            }`}
+          >
+            <MessageSquareText className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Text</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               setShowMiniGame((prev) => !prev);
               setShowPhoneQr(false);
               setShowKeyPanel(false);
+              setShowTextPanel(false);
             }}
             className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
               showMiniGame
@@ -425,6 +522,53 @@ export default function HomePage() {
           </div>
         ) : null}
 
+        {/* Optional Drawer: Send Text / Link */}
+        {showTextPanel ? (
+          <form
+            onSubmit={(event) => void handleSendText(event)}
+            className="animate-float-in w-full max-w-xl rounded-2xl border border-white/10 bg-[#12161c] p-5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-[#f3f5f8]">
+                <MessageSquareText className="h-4 w-4 text-blue-400" />
+                Send text or link
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowTextPanel(false)}
+                aria-label="Close text panel"
+                className="flex h-6 w-6 items-center justify-center rounded-full bg-white/[0.06] text-[#8b95a5] hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={draftText}
+              onChange={(event) => setDraftText(event.target.value)}
+              placeholder="Paste a link, password, or note to beam to connected devices..."
+              className="mt-3 w-full rounded-xl border border-white/10 bg-[#090b0e] p-3 text-sm text-[#f3f5f8] placeholder:text-[#8b95a5]/60 focus:border-blue-500 focus:outline-none"
+            />
+            <div className="mt-3 flex items-center justify-between gap-3">
+              <span className="text-xs text-[#8b95a5]">
+                {peers.length === 0
+                  ? 'No devices connected yet'
+                  : validSelectedIds.length > 0
+                    ? `Sending to ${validSelectedIds.length} selected device(s)`
+                    : `Sending to all ${peers.length} device(s)`}
+              </span>
+              <button
+                type="submit"
+                disabled={!draftText.trim() || peers.length === 0}
+                className="inline-flex items-center gap-1.5 rounded-full bg-blue-500 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-400 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Send className="h-3.5 w-3.5" />
+                Send
+              </button>
+            </div>
+          </form>
+        ) : null}
+
         {/* Optional Drawer: Remote Key Pairing */}
         {showKeyPanel ? (
           <div className="w-full max-w-xl">
@@ -460,7 +604,9 @@ export default function HomePage() {
                     activeProgress={getActiveProgressForPeer(peer.id)}
                     selectionMode={isMultiSelect}
                     isSelected={validSelectedIds.includes(peer.id)}
+                    isTrusted={trustedKeys.includes(buildTrustedKey(peer))}
                     onToggleSelect={handleToggleSelectPeer}
+                    onToggleTrust={handleToggleTrustPeer}
                     onSendFiles={(id, files) => void handleSendFiles(id, files)}
                   />
                 ))}
@@ -593,6 +739,7 @@ export default function HomePage() {
             transfers={transfers}
             onAccept={(id) => managerRef.current?.acceptIncomingTransfer(id)}
             onDecline={(id) => managerRef.current?.declineIncomingTransfer(id)}
+            onCancel={(id) => managerRef.current?.cancelTransfer(id)}
             onAcceptAll={(ids) => managerRef.current?.acceptManyIncoming(ids)}
             onDeclineAll={(ids) => managerRef.current?.declineManyIncoming(ids)}
             onOpenMiniGame={() => setShowMiniGame(true)}
