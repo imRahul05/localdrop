@@ -37,6 +37,15 @@ function formatBytes(bytes: number): string {
   return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
 }
 
+function formatEta(remainingBytes: number, speedBps: number): string {
+  if (speedBps <= 0 || remainingBytes <= 0) return '';
+  const seconds = Math.max(1, Math.round(remainingBytes / speedBps));
+  if (seconds < 60) return `~${seconds} s left`;
+  const mins = Math.floor(seconds / 60);
+  const remSec = seconds % 60;
+  return `~${mins}m ${remSec}s left`;
+}
+
 function isHttpUrl(value: string): boolean {
   return /^https?:\/\/\S+$/i.test(value.trim());
 }
@@ -251,7 +260,7 @@ export function TransferList({
         return (
           <div
             key={item.transferId}
-            className="rounded-2xl border border-white/10 bg-[#12161c]/95 p-4 shadow-2xl shadow-black/40 backdrop-blur-md"
+            className="rounded-[20px] border border-[#1f1f23] bg-[#111113]/85 p-4 backdrop-blur-md"
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
@@ -361,8 +370,8 @@ export function TransferList({
                 ) : null}
 
                 {item.status === 'transferring' ? (
-                  <span className="font-mono text-xs text-blue-400">
-                    {item.progress}% ({formatBytes(item.speedBps)}/s)
+                  <span className="font-mono text-xs text-[#a1a1aa]">
+                    {item.progress}% · {formatBytes(item.speedBps)}/s
                   </span>
                 ) : null}
 
@@ -407,21 +416,24 @@ export function TransferList({
             </div>
 
             {item.status === 'transferring' || item.status === 'completed' ? (
-              <div className="relative mt-3 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
-                <div
-                  className={`h-full transition-all duration-150 ${
-                    item.status === 'completed'
-                      ? 'bg-emerald-500'
-                      : 'bg-blue-500'
-                  }`}
-                  style={{ width: `${item.progress}%` }}
-                />
+              <div className="mt-3 space-y-1.5">
+                <div className="h-2 w-full overflow-hidden rounded-full bg-[#1c1c20]">
+                  <div
+                    className={`h-full rounded-full transition-all duration-150 ${
+                      item.status === 'completed'
+                        ? 'bg-emerald-500'
+                        : 'animate-ld-bar bg-blue-500'
+                    }`}
+                    style={{ width: `${item.progress}%` }}
+                  />
+                </div>
                 {item.status === 'transferring' ? (
-                  <div className="pointer-events-none absolute inset-0 overflow-hidden">
-                    <span className="animate-packet-1 absolute top-0 h-full w-10 rounded-full bg-white/45 blur-[1px]" />
-                    <span className="animate-packet-2 absolute top-0 h-full w-8 rounded-full bg-sky-200/40 blur-[1px]" />
-                    <span className="animate-packet-3 absolute top-0 h-full w-6 rounded-full bg-white/35 blur-[1px]" />
-                  </div>
+                  <p className="font-mono text-[11px] tracking-wide text-[#a1a1aa]">
+                    {item.fileName}
+                    {item.speedBps > 0
+                      ? ` · ${formatEta(item.fileSize - item.bytesTransferred, item.speedBps)}`
+                      : ''}
+                  </p>
                 ) : null}
               </div>
             ) : null}
