@@ -1,7 +1,14 @@
 'use client';
 
 import { useRef, useState } from 'react';
-import { Check, KeyRound, Laptop, Smartphone, Tablet } from 'lucide-react';
+import {
+  Check,
+  KeyRound,
+  Laptop,
+  ShieldCheck,
+  Smartphone,
+  Tablet,
+} from 'lucide-react';
 import { extractFilesFromDrop } from '@/lib/zip';
 import type { PeerDevice } from '@/types/signaling';
 
@@ -10,7 +17,9 @@ interface PeerCardProps {
   activeProgress?: number;
   selectionMode?: boolean;
   isSelected?: boolean;
+  isTrusted?: boolean;
   onToggleSelect?: (peerId: string) => void;
+  onToggleTrust?: (peer: PeerDevice) => void;
   onSendFiles: (peerId: string, files: File[]) => void;
 }
 
@@ -19,7 +28,9 @@ export function PeerCard({
   activeProgress,
   selectionMode = false,
   isSelected = false,
+  isTrusted = false,
   onToggleSelect,
+  onToggleTrust,
   onSendFiles,
 }: PeerCardProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -146,6 +157,15 @@ export function PeerCard({
             </span>
           ) : null}
 
+          {isTrusted ? (
+            <span
+              title="Trusted device (auto-accepts incoming files)"
+              className="absolute -left-0.5 -top-0.5 flex h-6 w-6 items-center justify-center rounded-full bg-[#12161c] text-emerald-400 ring-1 ring-emerald-500/40"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+            </span>
+          ) : null}
+
           {peer.scope === 'key' ? (
             <span
               title="Connected via pairing key"
@@ -169,6 +189,21 @@ export function PeerCard({
           </p>
         </div>
       </button>
+
+      {onToggleTrust ? (
+        <button
+          type="button"
+          onClick={() => onToggleTrust(peer)}
+          className={`mt-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors ${
+            isTrusted
+              ? 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+              : 'text-[#8b95a5]/75 hover:bg-white/[0.06] hover:text-[#f3f5f8]'
+          }`}
+        >
+          <ShieldCheck className="h-2.5 w-2.5" />
+          {isTrusted ? 'Trusted' : 'Trust'}
+        </button>
+      ) : null}
     </div>
   );
 }

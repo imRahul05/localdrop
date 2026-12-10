@@ -310,6 +310,19 @@ export function TransferList({
                         Swarm
                       </span>
                     ) : null}
+                    {item.connectionRoute === 'lan' ? (
+                      <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                        Direct Wi-Fi
+                      </span>
+                    ) : item.connectionRoute === 'p2p' ? (
+                      <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-medium text-sky-300">
+                        Direct P2P
+                      </span>
+                    ) : item.connectionRoute === 'turn' ? (
+                      <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                        TURN Relayed
+                      </span>
+                    ) : null}
                     {item.isAesEncrypted ? (
                       <Lock className="h-3 w-3 text-emerald-400" />
                     ) : null}

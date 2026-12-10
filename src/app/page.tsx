@@ -26,6 +26,11 @@ import {
   saveDeviceName,
   type LocalDeviceProfile,
 } from '@/lib/device';
+import {
+  buildTrustedKey,
+  loadTrustedKeys,
+  saveTrustedKeys,
+} from '@/lib/trusted';
 import { PeerTransferManager, type FileTransferItem } from '@/lib/webrtc';
 import type {
   ClientMessage,
@@ -72,11 +77,13 @@ export default function HomePage() {
   const [draftText, setDraftText] = useState('');
   const [isMultiSelect, setIsMultiSelect] = useState(false);
   const [selectedPeerIds, setSelectedPeerIds] = useState<string[]>([]);
+  const [trustedKeys, setTrustedKeys] = useState<string[]>([]);
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [sendError, setSendError] = useState<string | null>(null);
 
   const socketRef = useRef<WebSocket | null>(null);
   const peersRef = useRef<PeerDevice[]>([]);
+  const trustedKeysRef = useRef<string[]>([]);
   const activeKeyRef = useRef<string | null>(null);
   const profileRef = useRef<LocalDeviceProfile>(SSR_SAFE_PROFILE);
   const managerRef = useRef<PeerTransferManager | null>(null);
@@ -91,6 +98,22 @@ export default function HomePage() {
   }, []);
 
   const upsertTransfer = useCallback((updated: FileTransferItem) => {
+    if (
+      updated.itemKind === 'file' &&
+      updated.direction === 'receive' &&
+      updated.status === 'waiting-accept'
+    ) {
+      const senderPeer = peersRef.current.find((p) => p.id === updated.peerId);
+      if (
+        senderPeer &&
+        trustedKeysRef.current.includes(buildTrustedKey(senderPeer))
+      ) {
+        window.setTimeout(() => {
+          managerRef.current?.acceptIncomingTransfer(updated.transferId);
+        }, 0);
+      }
+    }
+
     setTransfers((prev) => {
       const idx = prev.findIndex(
         (item) => item.transferId === updated.transferId,
@@ -135,6 +158,9 @@ export default function HomePage() {
       ws.onopen = () => {
         setConnectionStatus('connected');
         setDeviceProfile(profileRef.current);
+        const storedTrusted = loadTrustedKeys();
+        trustedKeysRef.current = storedTrusted;
+        setTrustedKeys(storedTrusted);
         ws.send(
           JSON.stringify({
             type: 'register',
@@ -259,6 +285,16 @@ export default function HomePage() {
         ? prev.filter((id) => id !== peerId)
         : [...prev, peerId],
     );
+  }
+
+  function handleToggleTrustPeer(peer: PeerDevice): void {
+    const key = buildTrustedKey(peer);
+    const next = trustedKeysRef.current.includes(key)
+      ? trustedKeysRef.current.filter((item) => item !== key)
+      : [...trustedKeysRef.current, key];
+    trustedKeysRef.current = next;
+    setTrustedKeys(next);
+    saveTrustedKeys(next);
   }
 
   function openMultiFilePicker(targetIds: string[]): void {
@@ -568,7 +604,9 @@ export default function HomePage() {
                     activeProgress={getActiveProgressForPeer(peer.id)}
                     selectionMode={isMultiSelect}
                     isSelected={validSelectedIds.includes(peer.id)}
+                    isTrusted={trustedKeys.includes(buildTrustedKey(peer))}
                     onToggleSelect={handleToggleSelectPeer}
+                    onToggleTrust={handleToggleTrustPeer}
                     onSendFiles={(id, files) => void handleSendFiles(id, files)}
                   />
                 ))}

@@ -18,6 +18,8 @@ export type TransferDirection = 'send' | 'receive';
 
 export type TransferItemKind = 'file' | 'text';
 
+export type ConnectionRoute = 'lan' | 'p2p' | 'turn' | 'unknown';
+
 export type TransferStatus =
   | 'waiting-accept'
   | 'transferring'
@@ -41,6 +43,7 @@ export interface FileTransferItem {
   status: TransferStatus;
   isAesEncrypted: boolean;
   isSwarm?: boolean;
+  connectionRoute?: ConnectionRoute;
   textContent?: string;
   previewDataUrl?: string;
   downloadUrl?: string;
@@ -88,13 +91,20 @@ interface TextShareControl {
   text: string;
 }
 
+interface SwarmChunkRequestControl {
+  kind: 'swarm-chunk-request';
+  transferId: string;
+  missingIndices: number[];
+}
+
 type DataChannelControl =
   | FileOfferControl
   | FileAcceptControl
   | FileDeclineControl
   | FileCancelControl
   | FileCompleteControl
-  | TextShareControl;
+  | TextShareControl
+  | SwarmChunkRequestControl;
 
 interface OutgoingTransferState {
   transferId: string;
@@ -141,6 +151,8 @@ interface IncomingTransferState {
   isAesEncrypted: boolean;
   previewDataUrl?: string;
   startedAt: number;
+  lastChunkAt: number;
+  stallTimer?: number;
   accepted: boolean;
   isCompleted: boolean;
 }
@@ -204,6 +216,7 @@ export class PeerTransferManager {
   private incoming = new Map<string, IncomingTransferState>();
   private swarms = new Map<string, SwarmGroupState>();
   private swarmToIncomingId = new Map<string, string>();
+  private peerRoutes = new Map<string, ConnectionRoute>();
   private cancelledIds = new Set<string>();
   private rtcConfig: RTCConfiguration = DEFAULT_RTC_CONFIG;
   private callbacks: PeerTransferCallbacks;
@@ -467,6 +480,37 @@ export class PeerTransferManager {
       );
     }
 
+    const route = await this.inspectConnectionRoute(state.peerId);
+    state.lastChunkAt = Date.now();
+
+    if (state.swarmId && state.totalChunks > 0) {
+      state.stallTimer = window.setInterval(() => {
+        if (
+          state.isCompleted ||
+          this.cancelledIds.has(state.transferId) ||
+          Date.now() - state.lastChunkAt < 4000
+        ) {
+          return;
+        }
+        const missingIndices: number[] = [];
+        for (let idx = 0; idx < state.totalChunks; idx += 1) {
+          if (!state.receivedIndices.has(idx)) {
+            missingIndices.push(idx);
+            if (missingIndices.length >= 32) break;
+          }
+        }
+        if (missingIndices.length > 0 && channel.readyState === 'open') {
+          const req: SwarmChunkRequestControl = {
+            kind: 'swarm-chunk-request',
+            transferId: state.transferId,
+            missingIndices,
+          };
+          channel.send(JSON.stringify(req));
+          state.lastChunkAt = Date.now();
+        }
+      }, 3000);
+    }
+
     const acceptMsg: FileAcceptControl = {
       kind: 'file-accept',
       transferId: state.transferId,
@@ -488,6 +532,7 @@ export class PeerTransferManager {
       status: 'transferring',
       isAesEncrypted: state.isAesEncrypted,
       isSwarm: Boolean(state.swarmId),
+      connectionRoute: route,
       previewDataUrl: state.previewDataUrl,
     });
   }
@@ -647,8 +692,59 @@ export class PeerTransferManager {
   }
 
   public closeAll(): void {
+    for (const inc of this.incoming.values()) {
+      if (inc.stallTimer !== undefined) {
+        window.clearInterval(inc.stallTimer);
+      }
+    }
     for (const peerId of Array.from(this.connections.keys())) {
       this.closePeer(peerId);
+    }
+  }
+
+  private async inspectConnectionRoute(peerId: string): Promise<ConnectionRoute> {
+    const cached = this.peerRoutes.get(peerId);
+    if (cached && cached !== 'unknown') return cached;
+
+    const pc = this.connections.get(peerId);
+    if (!pc) return 'unknown';
+
+    try {
+      const stats = await pc.getStats();
+      let remoteCandidateId = '';
+      let localCandidateId = '';
+
+      stats.forEach((report) => {
+        if (report.type === 'candidate-pair') {
+          const pair = report as RTCIceCandidatePairStats;
+          if (pair.state === 'succeeded' && pair.nominated) {
+            remoteCandidateId = pair.remoteCandidateId ?? '';
+            localCandidateId = pair.localCandidateId ?? '';
+          }
+        }
+      });
+
+      let route: ConnectionRoute = 'unknown';
+      stats.forEach((report) => {
+        if (report.id === localCandidateId || report.id === remoteCandidateId) {
+          const cand = report as {
+            candidateType?: string;
+            address?: string;
+          };
+          if (cand.candidateType === 'relay') {
+            route = 'turn';
+          } else if (route !== 'turn' && cand.candidateType === 'host') {
+            route = 'lan';
+          } else if (route === 'unknown' && cand.candidateType) {
+            route = 'p2p';
+          }
+        }
+      });
+
+      this.peerRoutes.set(peerId, route);
+      return route;
+    } catch {
+      return 'unknown';
     }
   }
 
@@ -813,6 +909,7 @@ export class PeerTransferManager {
           isAesEncrypted: Boolean(aesKey),
           previewDataUrl: msg.previewDataUrl,
           startedAt: Date.now(),
+          lastChunkAt: Date.now(),
           accepted: false,
           isCompleted: false,
         };
@@ -915,6 +1012,9 @@ export class PeerTransferManager {
 
         const inc = this.incoming.get(msg.transferId);
         if (inc) {
+          if (inc.stallTimer !== undefined) {
+            window.clearInterval(inc.stallTimer);
+          }
           void inc.opfsWriter?.abort();
           if (inc.swarmId) {
             this.swarmToIncomingId.delete(inc.swarmId);
@@ -936,6 +1036,28 @@ export class PeerTransferManager {
             previewDataUrl: inc.previewDataUrl,
           });
           this.incoming.delete(msg.transferId);
+        }
+        break;
+      }
+
+      case 'swarm-chunk-request': {
+        const out = this.outgoing.get(msg.transferId);
+        if (!out?.swarmGroupId) return;
+        const swarm = this.swarms.get(out.swarmGroupId);
+        const channel = this.channels.get(peerId);
+        if (!swarm || !channel || channel.readyState !== 'open') return;
+
+        for (const chunkIndex of msg.missingIndices) {
+          if (chunkIndex < 0 || chunkIndex >= swarm.totalChunks) continue;
+          const start = chunkIndex * swarm.chunkSize;
+          const end = Math.min(start + swarm.chunkSize, swarm.file.size);
+          const rawSlice = new Uint8Array(
+            await swarm.file.slice(start, end).arrayBuffer(),
+          );
+          const payload = swarm.aesKey
+            ? await encryptChunk(swarm.aesKey, rawSlice)
+            : rawSlice;
+          channel.send(this.encodeFrame(swarm.swarmId, chunkIndex, payload));
         }
         break;
       }
@@ -1056,13 +1178,16 @@ export class PeerTransferManager {
       this.outgoing.delete(tid);
     }
 
-    this.swarms.delete(swarm.swarmId);
+    window.setTimeout(() => {
+      this.swarms.delete(swarm.swarmId);
+    }, 60_000);
   }
 
   private async streamFileChunks(state: OutgoingTransferState): Promise<void> {
     const channel = this.channels.get(state.peerId);
     if (!channel || channel.readyState !== 'open') return;
 
+    const route = await this.inspectConnectionRoute(state.peerId);
     let offset = 0;
     let chunkIndex = 0;
 
@@ -1112,6 +1237,7 @@ export class PeerTransferManager {
         speedBps: this.computeSpeed(offset, state.startedAt),
         status: 'transferring',
         isAesEncrypted: state.isAesEncrypted,
+        connectionRoute: route,
         previewDataUrl: state.previewDataUrl,
       });
     }
@@ -1140,6 +1266,7 @@ export class PeerTransferManager {
       speedBps: this.computeSpeed(state.file.size, state.startedAt),
       status: 'completed',
       isAesEncrypted: state.isAesEncrypted,
+      connectionRoute: route,
       previewDataUrl: state.previewDataUrl,
     });
 
@@ -1167,6 +1294,7 @@ export class PeerTransferManager {
     if (inc.receivedIndices.has(chunkIndex)) return;
 
     inc.receivedIndices.add(chunkIndex);
+    inc.lastChunkAt = Date.now();
     const rawPayload = view.slice(FRAME_HEADER_LEN);
 
     // If this chunk arrived directly from the original sender in Swarm mode, relay to peer swarm members
@@ -1215,6 +1343,7 @@ export class PeerTransferManager {
       status: 'transferring',
       isAesEncrypted: inc.isAesEncrypted,
       isSwarm: Boolean(inc.swarmId),
+      connectionRoute: this.peerRoutes.get(inc.peerId),
       previewDataUrl: inc.previewDataUrl,
     });
 
@@ -1228,6 +1357,9 @@ export class PeerTransferManager {
   ): Promise<void> {
     if (inc.isCompleted) return;
     inc.isCompleted = true;
+    if (inc.stallTimer !== undefined) {
+      window.clearInterval(inc.stallTimer);
+    }
 
     let downloadUrl: string;
     if (inc.opfsWriter) {
@@ -1260,6 +1392,7 @@ export class PeerTransferManager {
       status: 'completed',
       isAesEncrypted: inc.isAesEncrypted,
       isSwarm: Boolean(inc.swarmId),
+      connectionRoute: this.peerRoutes.get(inc.peerId),
       previewDataUrl: inc.previewDataUrl,
       downloadUrl,
     });
