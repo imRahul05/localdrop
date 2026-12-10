@@ -12,6 +12,7 @@ import {
   Sun,
   X,
 } from 'lucide-react';
+import { IncomingOfferSheet } from '@/components/IncomingOfferSheet';
 import { KeyPairingPanel } from '@/components/KeyPairingPanel';
 import { QrCodeBox } from '@/components/QrCodeBox';
 import { RadarStage } from '@/components/RadarStage';
@@ -311,6 +312,20 @@ export default function HomePage() {
 
   const hasActiveTransfer = transfers.some(
     (item) => item.status === 'transferring',
+  );
+  const pendingIncomingOffers = transfers.filter(
+    (item) =>
+      item.itemKind === 'file' &&
+      item.direction === 'receive' &&
+      item.status === 'waiting-accept',
+  );
+  const visibleTransfers = transfers.filter(
+    (item) =>
+      !(
+        item.itemKind === 'file' &&
+        item.direction === 'receive' &&
+        item.status === 'waiting-accept'
+      ),
   );
   const activeLanUrl = lanUrls[selectedLanIndex] ?? lanUrls[0] ?? '';
   const phoneQrUrl = isLocalhost && activeLanUrl ? activeLanUrl : pageOrigin;
@@ -725,6 +740,28 @@ export default function HomePage() {
         />
 
         <aside className="flex w-full max-w-md flex-col gap-4 lg:w-[400px] lg:shrink-0">
+          {visibleTransfers.length > 0 ? (
+            <TransferList
+              transfers={visibleTransfers}
+              onAccept={(id) => managerRef.current?.acceptIncomingTransfer(id)}
+              onDecline={(id) => managerRef.current?.declineIncomingTransfer(id)}
+              onCancel={(id) => managerRef.current?.cancelTransfer(id)}
+              onAcceptAll={(ids) => managerRef.current?.acceptManyIncoming(ids)}
+              onDeclineAll={(ids) =>
+                managerRef.current?.declineManyIncoming(ids)
+              }
+              onClearFinished={handleClearFinishedTransfers}
+              onOpenMiniGame={() => setShowMiniGame(true)}
+            />
+          ) : null}
+
+          {showMiniGame ? (
+            <TransferMiniGame
+              isTransferring={hasActiveTransfer}
+              onClose={() => setShowMiniGame(false)}
+            />
+          ) : null}
+
           <ReadyToSendPanel
             stagedFiles={stagedFiles}
             peers={peers}
@@ -745,26 +782,17 @@ export default function HomePage() {
               {sendError}
             </div>
           ) : null}
-
-          {showMiniGame ? (
-            <TransferMiniGame
-              isTransferring={hasActiveTransfer}
-              onClose={() => setShowMiniGame(false)}
-            />
-          ) : null}
-
-          <TransferList
-            transfers={transfers}
-            onAccept={(id) => managerRef.current?.acceptIncomingTransfer(id)}
-            onDecline={(id) => managerRef.current?.declineIncomingTransfer(id)}
-            onCancel={(id) => managerRef.current?.cancelTransfer(id)}
-            onAcceptAll={(ids) => managerRef.current?.acceptManyIncoming(ids)}
-            onDeclineAll={(ids) => managerRef.current?.declineManyIncoming(ids)}
-            onClearFinished={handleClearFinishedTransfers}
-            onOpenMiniGame={() => setShowMiniGame(true)}
-          />
         </aside>
       </main>
+
+      {/* Floating AirDrop-style Incoming Offer Sheet (No Scrolling Needed on Mobile) */}
+      <IncomingOfferSheet
+        offers={pendingIncomingOffers}
+        onAccept={(id) => managerRef.current?.acceptIncomingTransfer(id)}
+        onDecline={(id) => managerRef.current?.declineIncomingTransfer(id)}
+        onAcceptAll={(ids) => managerRef.current?.acceptManyIncoming(ids)}
+        onDeclineAll={(ids) => managerRef.current?.declineManyIncoming(ids)}
+      />
 
       {/* Quiet Footer */}
       <footer className="relative z-10 mx-auto flex w-full max-w-6xl items-center justify-center px-4 py-4 font-mono text-[11px] text-[var(--text-muted)]">
