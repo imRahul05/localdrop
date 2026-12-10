@@ -6,8 +6,10 @@ import {
   Gamepad2,
   KeyRound,
   MessageSquareText,
+  Moon,
   Send,
   Smartphone,
+  Sun,
   X,
 } from 'lucide-react';
 import { KeyPairingPanel } from '@/components/KeyPairingPanel';
@@ -34,6 +36,9 @@ import type {
 } from '@/types/signaling';
 
 type ConnectionStatus = 'connecting' | 'connected' | 'disconnected';
+type ThemeMode = 'dark' | 'light';
+
+const THEME_STORAGE_KEY = 'localdrop_theme';
 
 const SSR_SAFE_PROFILE: LocalDeviceProfile = {
   name: 'My Device',
@@ -71,6 +76,7 @@ export default function HomePage() {
   const [showKeyPanel, setShowKeyPanel] = useState(false);
   const [showMiniGame, setShowMiniGame] = useState(false);
   const [showTextPanel, setShowTextPanel] = useState(false);
+  const [theme, setTheme] = useState<ThemeMode>('dark');
 
   const [draftText, setDraftText] = useState('');
   const [stagedFiles, setStagedFiles] = useState<File[]>([]);
@@ -143,6 +149,12 @@ export default function HomePage() {
       void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
     }
 
+    const savedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (savedTheme === 'light') {
+      document.documentElement.classList.add('light');
+      document.documentElement.classList.remove('dark');
+    }
+
     let reconnectTimer: number | null = null;
     let isUnmounted = false;
 
@@ -155,6 +167,11 @@ export default function HomePage() {
       ws.onopen = () => {
         setConnectionStatus('connected');
         setDeviceProfile(profileRef.current);
+        setTheme(
+          window.localStorage.getItem(THEME_STORAGE_KEY) === 'light'
+            ? 'light'
+            : 'dark',
+        );
         setPageOrigin(window.location.origin);
         setIsLocalhost(
           window.location.hostname === 'localhost' ||
@@ -272,6 +289,14 @@ export default function HomePage() {
   );
   const activeLanUrl = lanUrls[selectedLanIndex] ?? lanUrls[0] ?? '';
   const phoneQrUrl = isLocalhost && activeLanUrl ? activeLanUrl : pageOrigin;
+
+  function handleToggleTheme(): void {
+    const next: ThemeMode = theme === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    document.documentElement.classList.toggle('light', next === 'light');
+    document.documentElement.classList.toggle('dark', next === 'dark');
+  }
 
   function handleRenameSelf(name: string): void {
     saveDeviceName(name);
@@ -409,21 +434,21 @@ export default function HomePage() {
         : `${peers.length} ${peers.length === 1 ? 'DEVICE' : 'DEVICES'} NEARBY`;
 
   return (
-    <div className="relative flex min-h-screen flex-col justify-between overflow-x-hidden text-[#fafaf9]">
+    <div className="relative flex min-h-screen flex-col justify-between overflow-x-hidden text-[var(--text-primary)]">
       {/* Studio Header */}
       <header className="relative z-20 mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-8 sm:py-6">
         <div className="flex items-center gap-3">
-          <div className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-blue-500 text-[#09090b]">
+          <div className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-blue-600 text-white shadow-sm">
             <ArrowDownToLine className="h-[18px] w-[18px]" strokeWidth={2.4} />
           </div>
-          <span className="font-display text-[19px] font-semibold tracking-tight text-white">
+          <span className="font-display text-[19px] font-semibold tracking-tight text-[var(--text-primary)]">
             LocalDrop
           </span>
-          <span className="hidden h-[26px] items-center gap-2 rounded-full border border-[#27272a] bg-[#09090b]/80 px-3 font-mono text-[11px] tracking-wider text-[#a1a1aa] sm:inline-flex">
+          <span className="hidden h-[26px] items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 font-mono text-[11px] tracking-wider text-[var(--text-muted)] sm:inline-flex">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
                 connectionStatus === 'connected'
-                  ? 'bg-blue-400 shadow-[0_0_8px_rgba(96,165,250,0.8)]'
+                  ? 'bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.8)]'
                   : 'animate-pulse bg-amber-400'
               }`}
             />
@@ -432,6 +457,24 @@ export default function HomePage() {
         </div>
 
         <nav aria-label="Actions" className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleToggleTheme}
+            aria-label={
+              theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
+            }
+            title={
+              theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
+            }
+            className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] sm:h-10 sm:w-10"
+          >
+            {theme === 'dark' ? (
+              <Sun className="h-4 w-4 text-amber-400" />
+            ) : (
+              <Moon className="h-4 w-4 text-blue-600" />
+            )}
+          </button>
+
           {phoneQrUrl ? (
             <button
               type="button"
@@ -444,8 +487,8 @@ export default function HomePage() {
               aria-label="Pair phone"
               className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors sm:h-10 sm:px-4 sm:text-sm ${
                 showPhoneQr
-                  ? 'border-blue-500/50 bg-blue-500/15 text-blue-300'
-                  : 'border-[#27272a] bg-[#09090b]/70 text-[#fafaf9] hover:border-[#3f3f46] hover:bg-[#18181b]'
+                  ? 'border-blue-500/50 bg-blue-500/15 text-blue-500'
+                  : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
               }`}
             >
               <Smartphone className="h-3.5 w-3.5" />
@@ -464,8 +507,8 @@ export default function HomePage() {
             aria-label="Send text"
             className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors sm:h-10 sm:px-4 sm:text-sm ${
               showTextPanel
-                ? 'border-blue-500/50 bg-blue-500/15 text-blue-300'
-                : 'border-[#27272a] bg-[#09090b]/70 text-[#fafaf9] hover:border-[#3f3f46] hover:bg-[#18181b]'
+                ? 'border-blue-500/50 bg-blue-500/15 text-blue-500'
+                : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
             }`}
           >
             <MessageSquareText className="h-3.5 w-3.5" />
@@ -483,8 +526,8 @@ export default function HomePage() {
             aria-label="Play mini-game"
             className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors sm:h-10 sm:px-4 sm:text-sm ${
               showMiniGame
-                ? 'border-blue-500/50 bg-blue-500/15 text-blue-300'
-                : 'border-[#27272a] bg-[#09090b]/70 text-[#fafaf9] hover:border-[#3f3f46] hover:bg-[#18181b]'
+                ? 'border-blue-500/50 bg-blue-500/15 text-blue-500'
+                : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
             }`}
           >
             <Gamepad2 className="h-3.5 w-3.5" />
@@ -501,8 +544,8 @@ export default function HomePage() {
             }}
             className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors sm:h-10 sm:px-4 sm:text-sm ${
               showKeyPanel || activeKey
-                ? 'border-blue-500/50 bg-blue-500/15 text-blue-300'
-                : 'border-[#27272a] bg-[#09090b]/70 text-[#fafaf9] hover:border-[#3f3f46] hover:bg-[#18181b]'
+                ? 'border-blue-500/50 bg-blue-500/15 text-blue-500'
+                : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
             }`}
           >
             <KeyRound className="h-3.5 w-3.5" />
@@ -515,17 +558,17 @@ export default function HomePage() {
       {showPhoneQr || showTextPanel || showKeyPanel ? (
         <div className="relative z-20 mx-auto w-full max-w-2xl px-4 pb-2 sm:px-8">
           {showPhoneQr && phoneQrUrl ? (
-            <div className="animate-float-in flex flex-col items-center justify-between gap-4 rounded-[20px] border border-[#1f1f23] bg-[#111113]/95 p-5 sm:flex-row">
+            <div className="animate-float-in flex flex-col items-center justify-between gap-4 rounded-[20px] border border-[var(--border-subtle)] bg-[var(--bg-surface-solid)] p-5 shadow-sm sm:flex-row">
               <div className="space-y-2 text-center sm:text-left">
-                <h2 className="font-display text-base font-semibold text-white">
+                <h2 className="font-display text-base font-semibold text-[var(--text-primary)]">
                   Open on your phone or tablet
                 </h2>
-                <p className="text-xs text-[#a1a1aa]">
+                <p className="text-xs text-[var(--text-muted)]">
                   {isLocalhost
                     ? 'Make sure your phone is on the same Wi-Fi, then scan or visit:'
                     : 'Scan with your phone camera to open this session:'}
                 </p>
-                <p className="break-all font-mono text-xs font-medium text-blue-400 sm:text-sm">
+                <p className="break-all font-mono text-xs font-medium text-blue-500 sm:text-sm">
                   {phoneQrUrl}
                 </p>
                 {isLocalhost && lanUrls.length > 1 ? (
@@ -537,8 +580,8 @@ export default function HomePage() {
                         onClick={() => setSelectedLanIndex(idx)}
                         className={`rounded-full px-2.5 py-0.5 font-mono text-[10px] transition-colors ${
                           idx === selectedLanIndex
-                            ? 'bg-blue-500/20 text-blue-300 ring-1 ring-blue-500/40'
-                            : 'bg-white/[0.04] text-[#a1a1aa] hover:text-white'
+                            ? 'bg-blue-500/20 text-blue-500 ring-1 ring-blue-500/40'
+                            : 'bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                         }`}
                       >
                         {url.replace(/^https?:\/\//, '')}
@@ -552,7 +595,7 @@ export default function HomePage() {
                   type="button"
                   onClick={() => setShowPhoneQr(false)}
                   aria-label="Close QR"
-                  className="absolute -right-2 -top-2 flex h-6 w-6 items-center justify-center rounded-full bg-[#1e242d] text-[#a1a1aa] ring-1 ring-white/10 hover:text-white"
+                  className="absolute -right-2 -top-2 flex h-6 w-6 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)] ring-1 ring-[var(--border-strong)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -564,18 +607,18 @@ export default function HomePage() {
           {showTextPanel ? (
             <form
               onSubmit={(event) => void handleSendText(event)}
-              className="animate-float-in rounded-[20px] border border-[#1f1f23] bg-[#111113]/95 p-5"
+              className="animate-float-in rounded-[20px] border border-[var(--border-subtle)] bg-[var(--bg-surface-solid)] p-5 shadow-sm"
             >
               <div className="flex items-center justify-between gap-2">
-                <h2 className="flex items-center gap-2 font-display text-base font-semibold text-[#fafaf9]">
-                  <MessageSquareText className="h-4 w-4 text-blue-400" />
+                <h2 className="flex items-center gap-2 font-display text-base font-semibold text-[var(--text-primary)]">
+                  <MessageSquareText className="h-4 w-4 text-blue-500" />
                   Send text or link
                 </h2>
                 <button
                   type="button"
                   onClick={() => setShowTextPanel(false)}
                   aria-label="Close text panel"
-                  className="flex h-6 w-6 items-center justify-center rounded-full bg-white/[0.06] text-[#a1a1aa] hover:text-white"
+                  className="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -585,10 +628,10 @@ export default function HomePage() {
                 value={draftText}
                 onChange={(event) => setDraftText(event.target.value)}
                 placeholder="Paste a link, password, or note to beam to connected devices..."
-                className="mt-3 w-full rounded-xl border border-[#27272a] bg-[#09090b] p-3 text-sm text-[#fafaf9] placeholder:text-[#71717a] focus:border-blue-500 focus:outline-none"
+                className="mt-3 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-3 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:outline-none"
               />
               <div className="mt-3 flex items-center justify-between gap-3">
-                <span className="text-xs text-[#a1a1aa]">
+                <span className="text-xs text-[var(--text-muted)]">
                   {peers.length === 0
                     ? 'No devices connected yet'
                     : effectiveSelectedIds.length > 0
@@ -598,7 +641,7 @@ export default function HomePage() {
                 <button
                   type="submit"
                   disabled={!draftText.trim() || peers.length === 0}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-500 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-400 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Send className="h-3.5 w-3.5" />
                   Send
@@ -677,7 +720,7 @@ export default function HomePage() {
       </main>
 
       {/* Quiet Footer */}
-      <footer className="relative z-10 mx-auto flex w-full max-w-6xl items-center justify-center px-4 py-4 font-mono text-[11px] text-[#71717a]">
+      <footer className="relative z-10 mx-auto flex w-full max-w-6xl items-center justify-center px-4 py-4 font-mono text-[11px] text-[var(--text-muted)]">
         Direct P2P encrypted transfer · 0 bytes stored on server
       </footer>
     </div>

@@ -110,9 +110,18 @@ export function RadarStage({
   return (
     <div className="relative aspect-square w-full max-w-[330px] shrink-0 sm:max-w-[440px] lg:max-w-[540px]">
       {/* Concentric Rings */}
-      <div className="pointer-events-none absolute inset-0 rounded-full border border-white/[0.05]" />
-      <div className="pointer-events-none absolute inset-[15%] rounded-full border border-white/[0.07]" />
-      <div className="animate-ld-orbit pointer-events-none absolute inset-[7.5%] rounded-full border border-dashed border-white/[0.1]" />
+      <div
+        className="pointer-events-none absolute inset-0 rounded-full border"
+        style={{ borderColor: 'var(--radar-ring-1)' }}
+      />
+      <div
+        className="pointer-events-none absolute inset-[15%] rounded-full border"
+        style={{ borderColor: 'var(--radar-ring-2)' }}
+      />
+      <div
+        className="animate-ld-orbit pointer-events-none absolute inset-[7.5%] rounded-full border border-dashed"
+        style={{ borderColor: 'var(--radar-orbit)' }}
+      />
 
       {/* Dual Radar Pulses */}
       <div className="animate-ld-pulse pointer-events-none absolute inset-0 rounded-full border border-blue-500/60" />
@@ -131,7 +140,7 @@ export function RadarStage({
             y1="50"
             x2={point.x}
             y2={point.y}
-            stroke="#3b82f6"
+            stroke="var(--accent)"
             strokeWidth="0.45"
             strokeDasharray="1.5 1.5"
           />
@@ -140,8 +149,17 @@ export function RadarStage({
 
       {/* Center Self Node */}
       <div className="absolute left-1/2 top-1/2 z-10 flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-2.5">
-        <div className="flex h-[72px] w-[72px] items-center justify-center rounded-[22px] border border-[#2a2a2e] bg-[#111113] text-blue-400 shadow-[0_0_0_8px_rgba(9,9,11,0.9),0_0_64px_rgba(59,130,246,0.24)] sm:h-[88px] sm:w-[88px] sm:rounded-[26px]">
-          <SelfIcon className="h-8 w-8 sm:h-9 sm:w-9" strokeWidth={1.6} />
+        <div
+          className="flex h-[72px] w-[72px] items-center justify-center rounded-[22px] border border-[var(--border-strong)] bg-[var(--bg-surface-solid)] text-blue-500 sm:h-[88px] sm:w-[88px] sm:rounded-[26px]"
+          style={{
+            boxShadow:
+              '0 0 0 8px var(--self-halo), 0 0 60px rgba(59,130,246,0.22)',
+          }}
+        >
+          <SelfIcon
+            className="animate-ld-icon h-8 w-8 sm:h-9 sm:w-9"
+            strokeWidth={1.6}
+          />
         </div>
 
         {isEditingName ? (
@@ -158,7 +176,7 @@ export function RadarStage({
               onChange={(event) => setDraftName(event.target.value)}
               maxLength={40}
               autoFocus
-              className="w-28 rounded-full border border-blue-500 bg-[#111113] px-2.5 py-0.5 text-center font-mono text-[11px] text-white focus:outline-none sm:w-36"
+              className="w-28 rounded-full border border-blue-500 bg-[var(--bg-surface-solid)] px-2.5 py-0.5 text-center font-mono text-[11px] text-[var(--text-primary)] focus:outline-none sm:w-36"
             />
             <button
               type="submit"
@@ -175,7 +193,7 @@ export function RadarStage({
               setDraftName(deviceProfile.name);
               setIsEditingName(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-full bg-[#09090b]/80 px-2.5 py-0.5 font-mono text-[11px] text-[#a1a1aa] transition-colors hover:bg-white/[0.08] hover:text-white sm:text-xs"
+            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-surface)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] sm:text-xs"
           >
             <span>YOU · {deviceProfile.name}</span>
             <Pencil className="h-2.5 w-2.5 opacity-70" />
@@ -227,12 +245,12 @@ export function RadarStage({
               className="group flex flex-col items-center gap-1.5 rounded-2xl p-1 transition-transform duration-200 hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               <span
-                className={`relative flex h-14 w-14 items-center justify-center rounded-full border bg-[#111113] transition-all duration-200 sm:h-[68px] sm:w-[68px] ${
+                className={`relative flex h-14 w-14 items-center justify-center rounded-full border bg-[var(--bg-surface-solid)] transition-all duration-200 sm:h-[68px] sm:w-[68px] ${
                   isDragging
-                    ? 'scale-110 border-blue-400 text-blue-300 shadow-[0_0_0_6px_rgba(59,130,246,0.22),0_0_36px_rgba(59,130,246,0.45)]'
+                    ? 'scale-110 border-blue-400 text-blue-500 shadow-[0_0_0_6px_rgba(59,130,246,0.22),0_0_36px_rgba(59,130,246,0.45)]'
                     : isSelected
-                      ? 'border-blue-500 text-blue-400 shadow-[0_0_0_6px_rgba(59,130,246,0.16),0_0_32px_rgba(59,130,246,0.35)]'
-                      : 'border-[#2a2a2e] text-[#d4d4d8] group-hover:border-blue-400/60 group-hover:text-blue-300'
+                      ? 'border-blue-500 text-blue-500 shadow-[0_0_0_6px_rgba(59,130,246,0.16),0_0_30px_rgba(59,130,246,0.3)]'
+                      : 'border-[var(--border-strong)] text-[var(--text-secondary)] group-hover:border-blue-400/70 group-hover:text-blue-500'
                 }`}
               >
                 {isTransferring ? (
@@ -245,7 +263,7 @@ export function RadarStage({
                       cy="34"
                       r={radius}
                       fill="none"
-                      stroke="rgba(255,255,255,0.08)"
+                      stroke="var(--border-subtle)"
                       strokeWidth="3"
                     />
                     <circle
@@ -253,7 +271,7 @@ export function RadarStage({
                       cy="34"
                       r={radius}
                       fill="none"
-                      stroke="#3b82f6"
+                      stroke="var(--accent)"
                       strokeWidth="3"
                       strokeLinecap="round"
                       strokeDasharray={circumference}
@@ -263,7 +281,8 @@ export function RadarStage({
                 ) : null}
 
                 <DeviceIcon
-                  className="h-5 w-5 sm:h-6 sm:w-6"
+                  style={{ animationDelay: `${index * 0.45}s` }}
+                  className="animate-ld-icon h-5 w-5 transition-transform duration-200 group-hover:scale-110 sm:h-6 sm:w-6"
                   strokeWidth={1.65}
                 />
 
@@ -272,7 +291,7 @@ export function RadarStage({
                     className={`absolute -right-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full transition-all ${
                       isSelected
                         ? 'bg-emerald-500 text-slate-950 shadow-[0_0_10px_rgba(16,185,129,0.6)]'
-                        : 'border border-white/25 bg-[#111113] text-transparent'
+                        : 'border border-[var(--border-strong)] bg-[var(--bg-surface-solid)] text-transparent'
                     }`}
                   >
                     <Check className="h-3 w-3 stroke-[3]" />
@@ -282,7 +301,7 @@ export function RadarStage({
                 {isTrusted ? (
                   <span
                     title="Trusted device (auto-accepts incoming files)"
-                    className="absolute -left-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full bg-[#111113] text-emerald-400 ring-1 ring-emerald-500/40"
+                    className="absolute -left-1 -top-1 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--bg-surface-solid)] text-emerald-500 ring-1 ring-emerald-500/40"
                   >
                     <ShieldCheck className="h-3 w-3" />
                   </span>
@@ -291,17 +310,17 @@ export function RadarStage({
                 {peer.scope === 'key' ? (
                   <span
                     title="Connected via pairing key"
-                    className="absolute -bottom-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-[#111113] text-blue-400 ring-1 ring-white/15"
+                    className="absolute -bottom-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--bg-surface-solid)] text-blue-500 ring-1 ring-[var(--border-strong)]"
                   >
                     <KeyRound className="h-2.5 w-2.5" />
                   </span>
                 ) : null}
               </span>
 
-              <span className="max-w-[92px] truncate text-xs font-semibold text-[#fafaf9] sm:max-w-[116px] sm:text-sm">
+              <span className="max-w-[92px] truncate text-xs font-semibold text-[var(--text-primary)] sm:max-w-[116px] sm:text-sm">
                 {peer.name}
               </span>
-              <span className="font-mono text-[10px] uppercase tracking-wider text-[#a1a1aa]">
+              <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
                 {isTransferring ? `${progress}%` : peer.os}
               </span>
             </button>
@@ -311,8 +330,8 @@ export function RadarStage({
               onClick={() => onToggleTrust(peer)}
               className={`mt-0.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors ${
                 isTrusted
-                  ? 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
-                  : 'text-[#a1a1aa]/70 hover:bg-white/[0.06] hover:text-white'
+                  ? 'bg-emerald-500/15 text-emerald-600 hover:bg-emerald-500/25 dark:text-emerald-300'
+                  : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
               }`}
             >
               <ShieldCheck className="h-2.5 w-2.5" />
