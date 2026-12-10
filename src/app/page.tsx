@@ -70,6 +70,9 @@ export default function HomePage() {
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [keyError, setKeyError] = useState<string | null>(null);
   const [lanUrls, setLanUrls] = useState<string[]>([]);
+  const [selectedLanIndex, setSelectedLanIndex] = useState(0);
+  const [pageOrigin, setPageOrigin] = useState('');
+  const [isLocalhost, setIsLocalhost] = useState(false);
   const [showPhoneQr, setShowPhoneQr] = useState(false);
   const [showKeyPanel, setShowKeyPanel] = useState(false);
   const [showMiniGame, setShowMiniGame] = useState(false);
@@ -158,6 +161,11 @@ export default function HomePage() {
       ws.onopen = () => {
         setConnectionStatus('connected');
         setDeviceProfile(profileRef.current);
+        setPageOrigin(window.location.origin);
+        setIsLocalhost(
+          window.location.hostname === 'localhost' ||
+            window.location.hostname === '127.0.0.1',
+        );
         const storedTrusted = loadTrustedKeys();
         trustedKeysRef.current = storedTrusted;
         setTrustedKeys(storedTrusted);
@@ -380,7 +388,8 @@ export default function HomePage() {
   const hasActiveTransfer = transfers.some(
     (item) => item.status === 'transferring',
   );
-  const primaryLanUrl = lanUrls[0] ?? '';
+  const activeLanUrl = lanUrls[selectedLanIndex] ?? lanUrls[0] ?? '';
+  const phoneQrUrl = isLocalhost && activeLanUrl ? activeLanUrl : pageOrigin;
   const SelfIcon =
     deviceProfile.deviceKind === 'mobile'
       ? Smartphone
@@ -394,8 +403,8 @@ export default function HomePage() {
       <div className="pointer-events-none absolute left-1/2 top-1/2 h-[540px] w-[540px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-blue-500/[0.06] blur-[120px]" />
 
       {/* Minimal Header */}
-      <header className="relative z-10 mx-auto flex w-full max-w-4xl items-center justify-between px-5 py-5">
-        <div className="flex items-center gap-3">
+      <header className="relative z-10 mx-auto flex w-full max-w-4xl items-center justify-between gap-2 px-4 py-4 sm:px-6 sm:py-5">
+        <div className="flex items-center gap-2.5">
           <div className="flex items-center gap-2">
             <span
               className={`h-2 w-2 rounded-full ${
@@ -410,24 +419,27 @@ export default function HomePage() {
               LocalDrop
             </span>
           </div>
-          <span className="hidden items-center gap-1 rounded-full border border-white/10 bg-white/[0.03] px-2.5 py-0.5 text-[11px] text-[#8b95a5] sm:inline-flex">
+          <span className="hidden items-center gap-1 rounded-full border border-white/10 bg-white/[0.03] px-2.5 py-0.5 text-[11px] text-[#8b95a5] md:inline-flex">
             <ShieldCheck className="h-3 w-3 text-emerald-400" />
             P2P Encrypted
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
-          {primaryLanUrl ? (
+        <div className="flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
+          {phoneQrUrl ? (
             <button
               type="button"
               onClick={() => {
                 setShowPhoneQr((prev) => !prev);
                 setShowKeyPanel(false);
+                setShowTextPanel(false);
+                setShowMiniGame(false);
               }}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+              aria-label="Phone QR"
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors sm:px-3.5 ${
                 showPhoneQr
                   ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
-                  : 'border-white/10 bg-white/[0.04] text-[#f3f5f8] hover:bg-white/[0.08]'
+                  : 'border-white/10 bg-white/[0.05] text-[#f3f5f8] hover:bg-white/[0.1]'
               }`}
             >
               <Smartphone className="h-3.5 w-3.5" />
@@ -443,10 +455,11 @@ export default function HomePage() {
               setShowKeyPanel(false);
               setShowMiniGame(false);
             }}
-            className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+            aria-label="Send Text"
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors sm:px-3.5 ${
               showTextPanel
                 ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
-                : 'border-white/10 bg-white/[0.04] text-[#f3f5f8] hover:bg-white/[0.08]'
+                : 'border-white/10 bg-white/[0.05] text-[#f3f5f8] hover:bg-white/[0.1]'
             }`}
           >
             <MessageSquareText className="h-3.5 w-3.5" />
@@ -461,10 +474,11 @@ export default function HomePage() {
               setShowKeyPanel(false);
               setShowTextPanel(false);
             }}
-            className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+            aria-label="Play Mini-Game"
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors sm:px-3.5 ${
               showMiniGame
                 ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
-                : 'border-white/10 bg-white/[0.04] text-[#f3f5f8] hover:bg-white/[0.08]'
+                : 'border-white/10 bg-white/[0.05] text-[#f3f5f8] hover:bg-white/[0.1]'
             }`}
           >
             <Gamepad2 className="h-3.5 w-3.5" />
@@ -477,38 +491,57 @@ export default function HomePage() {
               setShowKeyPanel((prev) => !prev);
               setShowPhoneQr(false);
               setShowMiniGame(false);
+              setShowTextPanel(false);
             }}
-            className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors sm:px-3.5 ${
               showKeyPanel || activeKey
                 ? 'border-blue-500/40 bg-blue-500/15 text-blue-300'
-                : 'border-white/10 bg-white/[0.04] text-[#f3f5f8] hover:bg-white/[0.08]'
+                : 'border-white/10 bg-white/[0.05] text-[#f3f5f8] hover:bg-white/[0.1]'
             }`}
           >
             <KeyRound className="h-3.5 w-3.5" />
-            <span>{activeKey ? activeKey : 'Remote Key'}</span>
+            <span>{activeKey ? activeKey : 'Key'}</span>
           </button>
         </div>
       </header>
 
       {/* Center Discovery Stage */}
-      <main className="relative z-10 mx-auto flex w-full max-w-4xl flex-1 flex-col items-center justify-center gap-8 px-5 py-6">
+      <main className="relative z-10 mx-auto flex w-full max-w-4xl flex-1 flex-col items-center justify-center gap-6 px-4 py-4 sm:gap-8 sm:px-6 sm:py-6">
         {/* Optional Drawer: Phone QR */}
-        {showPhoneQr && primaryLanUrl ? (
+        {showPhoneQr && phoneQrUrl ? (
           <div className="animate-float-in flex w-full max-w-xl flex-col items-center justify-between gap-4 rounded-2xl border border-white/10 bg-[#12161c] p-5 sm:flex-row">
-            <div className="space-y-1.5 text-center sm:text-left">
-              <div className="flex items-center justify-center gap-2 sm:justify-start">
-                <h2 className="text-sm font-semibold text-white">
-                  Open on your phone or tablet
-                </h2>
-              </div>
+            <div className="space-y-2 text-center sm:text-left">
+              <h2 className="text-sm font-semibold text-white">
+                Open on your phone or tablet
+              </h2>
               <p className="text-xs text-[#8b95a5]">
-                Connect to the same Wi-Fi, then scan or visit:
+                {isLocalhost
+                  ? 'Make sure your phone is on the same Wi-Fi, then scan or visit:'
+                  : 'Scan with your phone camera to open this session:'}
               </p>
-              <p className="font-mono text-sm font-medium text-blue-400">
-                {primaryLanUrl}
+              <p className="break-all font-mono text-xs font-medium text-blue-400 sm:text-sm">
+                {phoneQrUrl}
               </p>
+              {isLocalhost && lanUrls.length > 1 ? (
+                <div className="flex flex-wrap justify-center gap-1.5 pt-1 sm:justify-start">
+                  {lanUrls.map((url, idx) => (
+                    <button
+                      key={url}
+                      type="button"
+                      onClick={() => setSelectedLanIndex(idx)}
+                      className={`rounded-full px-2.5 py-0.5 font-mono text-[10px] transition-colors ${
+                        idx === selectedLanIndex
+                          ? 'bg-blue-500/20 text-blue-300 ring-1 ring-blue-500/40'
+                          : 'bg-white/[0.04] text-[#8b95a5] hover:text-white'
+                      }`}
+                    >
+                      {url.replace(/^https?:\/\//, '')}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
             </div>
-            <div className="relative">
+            <div className="relative shrink-0">
               <button
                 type="button"
                 onClick={() => setShowPhoneQr(false)}
@@ -517,7 +550,7 @@ export default function HomePage() {
               >
                 <X className="h-3.5 w-3.5" />
               </button>
-              <QrCodeBox value={primaryLanUrl} size={120} />
+              <QrCodeBox value={phoneQrUrl} size={124} />
             </div>
           </div>
         ) : null}

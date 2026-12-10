@@ -36,20 +36,52 @@ const KEY_TTL_MS = 30 * 60 * 1000;
 const clients = new Map<string, ConnectedClient>();
 const keyRooms = new Map<string, KeyRoom>();
 
-function getLanUrls(serverPort: number): string[] {
-  const interfaces = networkInterfaces();
-  const urls: string[] = [];
+const IGNORED_IFACE_PREFIXES = [
+  'utun',
+  'awdl',
+  'llw',
+  'bridge',
+  'docker',
+  'veth',
+  'vmnet',
+  'vboxnet',
+  'tailscale',
+  'tun',
+  'tap',
+  'lo',
+];
 
-  for (const entries of Object.values(interfaces)) {
+const PREFERRED_IFACES = ['en0', 'en1', 'wlan0', 'eth0', 'wi-fi'];
+
+function getLanUrls(serverPort: number): string[] {
+  if (process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PUBLIC_DOMAIN) {
+    return [];
+  }
+
+  const interfaces = networkInterfaces();
+  const preferred: string[] = [];
+  const others: string[] = [];
+
+  for (const [ifaceName, entries] of Object.entries(interfaces)) {
     if (!entries) continue;
+    const lowerName = ifaceName.toLowerCase();
+    if (IGNORED_IFACE_PREFIXES.some((prefix) => lowerName.startsWith(prefix))) {
+      continue;
+    }
+
     for (const entry of entries) {
-      if (entry.family === 'IPv4' && !entry.internal) {
-        urls.push(`http://${entry.address}:${serverPort}`);
+      if (entry.family !== 'IPv4' || entry.internal) continue;
+      if (entry.address.endsWith('.0')) continue;
+      const url = `http://${entry.address}:${serverPort}`;
+      if (PREFERRED_IFACES.some((name) => lowerName.includes(name))) {
+        preferred.push(url);
+      } else {
+        others.push(url);
       }
     }
   }
 
-  return urls;
+  return [...preferred, ...others];
 }
 
 function normalizeIp(rawIp: string | undefined): string {
