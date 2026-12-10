@@ -62,10 +62,17 @@ export type ClientMessage =
   | LeaveKeyPayload
   | ClientSignalPayload;
 
+export interface IceServerConfig {
+  urls: string;
+  username?: string;
+  credential?: string;
+}
+
 export interface RegisteredMessage {
   type: 'registered';
   peerId: string;
   lanUrls: string[];
+  iceServers: IceServerConfig[];
 }
 
 export interface PeersListMessage {

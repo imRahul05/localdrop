@@ -6,6 +6,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import type {
   ClientMessage,
   DeviceKind,
+  IceServerConfig,
   PeerDevice,
   ServerMessage,
 } from './src/types/signaling';
@@ -34,6 +35,22 @@ const KEY_TTL_MS = 30 * 60 * 1000;
 
 const clients = new Map<string, ConnectedClient>();
 const keyRooms = new Map<string, KeyRoom>();
+
+function getIceServers(): IceServerConfig[] {
+  const servers: IceServerConfig[] = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+  ];
+  const turnUrl = process.env.TURN_URL?.trim();
+  if (turnUrl) {
+    servers.push({
+      urls: turnUrl,
+      username: process.env.TURN_USERNAME?.trim() || undefined,
+      credential: process.env.TURN_CREDENTIAL?.trim() || undefined,
+    });
+  }
+  return servers;
+}
 
 function getLanUrls(serverPort: number): string[] {
   const interfaces = networkInterfaces();
@@ -217,6 +234,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         type: 'registered',
         peerId: client.id,
         lanUrls: getLanUrls(port),
+        iceServers: getIceServers(),
       });
       broadcastPeersToGroup(client.lanGroup);
       break;

@@ -5,26 +5,32 @@ import {
   generateSaltBase64,
   isWebCryptoAvailable,
 } from '@/lib/crypto';
+import { createOpfsWriter, type OpfsFileWriter } from '@/lib/opfs';
 import { generateFilePreview } from '@/lib/preview';
 import type {
   ClientSignalPayload,
   IceCandidatePayload,
+  IceServerConfig,
   ServerSignalMessage,
 } from '@/types/signaling';
 
 export type TransferDirection = 'send' | 'receive';
+
+export type TransferItemKind = 'file' | 'text';
 
 export type TransferStatus =
   | 'waiting-accept'
   | 'transferring'
   | 'completed'
   | 'declined'
+  | 'cancelled'
   | 'error';
 
 export interface FileTransferItem {
   transferId: string;
   peerId: string;
   peerName: string;
+  itemKind: TransferItemKind;
   direction: TransferDirection;
   fileName: string;
   fileSize: number;
@@ -34,6 +40,8 @@ export interface FileTransferItem {
   speedBps: number;
   status: TransferStatus;
   isAesEncrypted: boolean;
+  isSwarm?: boolean;
+  textContent?: string;
   previewDataUrl?: string;
   downloadUrl?: string;
   errorMessage?: string;
@@ -42,9 +50,12 @@ export interface FileTransferItem {
 interface FileOfferControl {
   kind: 'file-offer';
   transferId: string;
+  swarmId?: string;
+  swarmPeers?: string[];
   name: string;
   size: number;
   mimeType: string;
+  chunkSize: number;
   totalChunks: number;
   saltBase64: string;
   isAesEncrypted: boolean;
@@ -61,41 +72,77 @@ interface FileDeclineControl {
   transferId: string;
 }
 
+interface FileCancelControl {
+  kind: 'file-cancel';
+  transferId: string;
+}
+
 interface FileCompleteControl {
   kind: 'file-complete';
   transferId: string;
+}
+
+interface TextShareControl {
+  kind: 'text-share';
+  transferId: string;
+  text: string;
 }
 
 type DataChannelControl =
   | FileOfferControl
   | FileAcceptControl
   | FileDeclineControl
-  | FileCompleteControl;
+  | FileCancelControl
+  | FileCompleteControl
+  | TextShareControl;
 
 interface OutgoingTransferState {
   transferId: string;
   peerId: string;
   file: File;
+  chunkSize: number;
+  totalChunks: number;
   aesKey: CryptoKey | null;
   isAesEncrypted: boolean;
   previewDataUrl?: string;
+  startedAt: number;
+  swarmGroupId?: string;
+}
+
+interface SwarmGroupState {
+  swarmId: string;
+  file: File;
+  chunkSize: number;
+  totalChunks: number;
+  aesKey: CryptoKey | null;
+  isAesEncrypted: boolean;
+  previewDataUrl?: string;
+  memberTransferIds: Map<string, string>;
+  acceptedPeerIds: string[];
+  isStreaming: boolean;
   startedAt: number;
 }
 
 interface IncomingTransferState {
   transferId: string;
   peerId: string;
+  swarmId?: string;
+  swarmPeers: string[];
   name: string;
   size: number;
   mimeType: string;
+  chunkSize: number;
   totalChunks: number;
-  receivedChunks: Uint8Array[];
+  receivedChunks: (Uint8Array | undefined)[];
+  receivedIndices: Set<number>;
   receivedBytes: number;
+  opfsWriter: OpfsFileWriter | null;
   aesKey: CryptoKey | null;
   isAesEncrypted: boolean;
   previewDataUrl?: string;
   startedAt: number;
   accepted: boolean;
+  isCompleted: boolean;
 }
 
 export interface PeerTransferCallbacks {
@@ -110,8 +157,11 @@ const MAX_CHUNK_SIZE = 262_144;
 const FRAME_OVERHEAD_BYTES = 128;
 const BUFFER_HIGH_WATER = 4_194_304;
 const TRANSFER_ID_LEN = 36;
+const CHUNK_INDEX_LEN = 4;
+const FRAME_HEADER_LEN = TRANSFER_ID_LEN + CHUNK_INDEX_LEN;
+const SWARM_MIN_FILE_BYTES = 524_288;
 
-const RTC_CONFIG: RTCConfiguration = {
+const DEFAULT_RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
@@ -152,10 +202,63 @@ export class PeerTransferManager {
   private pendingIce = new Map<string, IceCandidatePayload[]>();
   private outgoing = new Map<string, OutgoingTransferState>();
   private incoming = new Map<string, IncomingTransferState>();
+  private swarms = new Map<string, SwarmGroupState>();
+  private swarmToIncomingId = new Map<string, string>();
+  private cancelledIds = new Set<string>();
+  private rtcConfig: RTCConfiguration = DEFAULT_RTC_CONFIG;
   private callbacks: PeerTransferCallbacks;
 
   constructor(callbacks: PeerTransferCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  public updateIceServers(servers: IceServerConfig[]): void {
+    if (servers.length === 0) return;
+    this.rtcConfig = {
+      iceServers: servers.map((server) => ({
+        urls: server.urls,
+        username: server.username,
+        credential: server.credential,
+      })),
+    };
+  }
+
+  public async sendTextToPeers(
+    peerIds: string[],
+    text: string,
+  ): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed || peerIds.length === 0) return;
+
+    await Promise.all(
+      peerIds.map(async (peerId) => {
+        const channel = await this.ensureChannel(peerId);
+        const transferId = createTransferUuid();
+        const msg: TextShareControl = {
+          kind: 'text-share',
+          transferId,
+          text: trimmed,
+        };
+        channel.send(JSON.stringify(msg));
+
+        this.callbacks.onTransferUpdate({
+          transferId,
+          peerId,
+          peerName: this.callbacks.getPeerName(peerId),
+          itemKind: 'text',
+          direction: 'send',
+          fileName: 'Text message',
+          fileSize: new TextEncoder().encode(trimmed).length,
+          mimeType: 'text/plain',
+          progress: 100,
+          bytesTransferred: trimmed.length,
+          speedBps: 0,
+          status: 'completed',
+          isAesEncrypted: false,
+          textContent: trimmed,
+        });
+      }),
+    );
   }
 
   public async sendFilesToPeers(
@@ -163,16 +266,104 @@ export class PeerTransferManager {
     files: File[],
   ): Promise<void> {
     if (peerIds.length === 0 || files.length === 0) return;
-    const results = await Promise.allSettled(
-      peerIds.map((peerId) => this.sendFilesToPeer(peerId, files)),
+
+    if (peerIds.length === 1) {
+      await this.sendFilesToPeer(peerIds[0], files);
+      return;
+    }
+
+    const channels = await Promise.all(
+      peerIds.map((peerId) => this.ensureChannel(peerId)),
     );
-    const firstRejected = results.find(
-      (result): result is PromiseRejectedResult => result.status === 'rejected',
-    );
-    if (firstRejected) {
-      throw firstRejected.reason instanceof Error
-        ? firstRejected.reason
-        : new Error('Failed to send files to one or more devices.');
+
+    const passphrase = this.callbacks.getPairingPassphrase();
+    const canAes = Boolean(passphrase && isWebCryptoAvailable());
+
+    for (const file of files) {
+      const useSwarm = file.size >= SWARM_MIN_FILE_BYTES;
+      if (!useSwarm) {
+        await Promise.all(
+          peerIds.map((peerId) => this.sendFilesToPeer(peerId, [file])),
+        );
+        continue;
+      }
+
+      const swarmId = createTransferUuid();
+      const chunkSize = Math.min(
+        ...peerIds.map((id) => this.getEffectiveChunkSize(id)),
+      );
+      const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+      const saltBase64 = canAes ? generateSaltBase64() : '';
+      const aesKey =
+        canAes && passphrase ? await deriveAesKey(passphrase, saltBase64) : null;
+      const previewDataUrl = await generateFilePreview(file);
+
+      const swarmState: SwarmGroupState = {
+        swarmId,
+        file,
+        chunkSize,
+        totalChunks,
+        aesKey,
+        isAesEncrypted: Boolean(aesKey),
+        previewDataUrl,
+        memberTransferIds: new Map<string, string>(),
+        acceptedPeerIds: [],
+        isStreaming: false,
+        startedAt: Date.now(),
+      };
+      this.swarms.set(swarmId, swarmState);
+
+      peerIds.forEach((peerId, index) => {
+        const transferId = createTransferUuid();
+        swarmState.memberTransferIds.set(peerId, transferId);
+
+        this.outgoing.set(transferId, {
+          transferId,
+          peerId,
+          file,
+          chunkSize,
+          totalChunks,
+          aesKey,
+          isAesEncrypted: Boolean(aesKey),
+          previewDataUrl,
+          startedAt: Date.now(),
+          swarmGroupId: swarmId,
+        });
+
+        this.callbacks.onTransferUpdate({
+          transferId,
+          peerId,
+          peerName: this.callbacks.getPeerName(peerId),
+          itemKind: 'file',
+          direction: 'send',
+          fileName: file.name,
+          fileSize: file.size,
+          mimeType: file.type || 'application/octet-stream',
+          progress: 0,
+          bytesTransferred: 0,
+          speedBps: 0,
+          status: 'waiting-accept',
+          isAesEncrypted: Boolean(aesKey),
+          isSwarm: true,
+          previewDataUrl,
+        });
+
+        const offerMsg: FileOfferControl = {
+          kind: 'file-offer',
+          transferId,
+          swarmId,
+          swarmPeers: peerIds.filter((id) => id !== peerId),
+          name: file.name,
+          size: file.size,
+          mimeType: file.type || 'application/octet-stream',
+          chunkSize,
+          totalChunks,
+          saltBase64,
+          isAesEncrypted: Boolean(aesKey),
+          previewDataUrl,
+        };
+        channels[index].send(JSON.stringify(offerMsg));
+      });
     }
   }
 
@@ -194,6 +385,8 @@ export class PeerTransferManager {
         transferId,
         peerId,
         file,
+        chunkSize,
+        totalChunks,
         aesKey,
         isAesEncrypted: Boolean(aesKey),
         previewDataUrl,
@@ -205,6 +398,7 @@ export class PeerTransferManager {
         transferId,
         peerId,
         peerName: this.callbacks.getPeerName(peerId),
+        itemKind: 'file',
         direction: 'send',
         fileName: file.name,
         fileSize: file.size,
@@ -223,6 +417,7 @@ export class PeerTransferManager {
         name: file.name,
         size: file.size,
         mimeType: file.type || 'application/octet-stream',
+        chunkSize,
         totalChunks,
         saltBase64,
         isAesEncrypted: state.isAesEncrypted,
@@ -253,16 +448,36 @@ export class PeerTransferManager {
     state.accepted = true;
     state.startedAt = Date.now();
 
+    void this.prepareIncomingAndAccept(state, channel);
+  }
+
+  private async prepareIncomingAndAccept(
+    state: IncomingTransferState,
+    channel: RTCDataChannel,
+  ): Promise<void> {
+    if (state.size > 0) {
+      state.opfsWriter = await createOpfsWriter(state.transferId);
+    }
+
+    if (state.swarmId && state.swarmPeers.length > 0) {
+      await Promise.all(
+        state.swarmPeers.map((swarmPeerId) =>
+          this.ensureChannel(swarmPeerId).catch(() => null),
+        ),
+      );
+    }
+
     const acceptMsg: FileAcceptControl = {
       kind: 'file-accept',
-      transferId,
+      transferId: state.transferId,
     };
     channel.send(JSON.stringify(acceptMsg));
 
     this.callbacks.onTransferUpdate({
-      transferId,
+      transferId: state.transferId,
       peerId: state.peerId,
       peerName: this.callbacks.getPeerName(state.peerId),
+      itemKind: 'file',
       direction: 'receive',
       fileName: state.name,
       fileSize: state.size,
@@ -272,6 +487,7 @@ export class PeerTransferManager {
       speedBps: 0,
       status: 'transferring',
       isAesEncrypted: state.isAesEncrypted,
+      isSwarm: Boolean(state.swarmId),
       previewDataUrl: state.previewDataUrl,
     });
   }
@@ -292,6 +508,7 @@ export class PeerTransferManager {
       transferId,
       peerId: state.peerId,
       peerName: this.callbacks.getPeerName(state.peerId),
+      itemKind: 'file',
       direction: 'receive',
       fileName: state.name,
       fileSize: state.size,
@@ -301,9 +518,80 @@ export class PeerTransferManager {
       speedBps: 0,
       status: 'declined',
       isAesEncrypted: state.isAesEncrypted,
+      previewDataUrl: state.previewDataUrl,
     });
 
+    if (state.swarmId) {
+      this.swarmToIncomingId.delete(state.swarmId);
+    }
     this.incoming.delete(transferId);
+  }
+
+  public cancelTransfer(transferId: string): void {
+    this.cancelledIds.add(transferId);
+
+    const out = this.outgoing.get(transferId);
+    if (out) {
+      const channel = this.channels.get(out.peerId);
+      if (channel && channel.readyState === 'open') {
+        const cancelMsg: FileCancelControl = {
+          kind: 'file-cancel',
+          transferId,
+        };
+        channel.send(JSON.stringify(cancelMsg));
+      }
+      this.callbacks.onTransferUpdate({
+        transferId,
+        peerId: out.peerId,
+        peerName: this.callbacks.getPeerName(out.peerId),
+        itemKind: 'file',
+        direction: 'send',
+        fileName: out.file.name,
+        fileSize: out.file.size,
+        mimeType: out.file.type || 'application/octet-stream',
+        progress: 0,
+        bytesTransferred: 0,
+        speedBps: 0,
+        status: 'cancelled',
+        isAesEncrypted: out.isAesEncrypted,
+        previewDataUrl: out.previewDataUrl,
+      });
+      this.outgoing.delete(transferId);
+      return;
+    }
+
+    const inc = this.incoming.get(transferId);
+    if (inc) {
+      const channel = this.channels.get(inc.peerId);
+      if (channel && channel.readyState === 'open') {
+        const cancelMsg: FileCancelControl = {
+          kind: 'file-cancel',
+          transferId,
+        };
+        channel.send(JSON.stringify(cancelMsg));
+      }
+      void inc.opfsWriter?.abort();
+      if (inc.swarmId) {
+        this.swarmToIncomingId.delete(inc.swarmId);
+      }
+      this.callbacks.onTransferUpdate({
+        transferId,
+        peerId: inc.peerId,
+        peerName: this.callbacks.getPeerName(inc.peerId),
+        itemKind: 'file',
+        direction: 'receive',
+        fileName: inc.name,
+        fileSize: inc.size,
+        mimeType: inc.mimeType,
+        progress: 0,
+        bytesTransferred: inc.receivedBytes,
+        speedBps: 0,
+        status: 'cancelled',
+        isAesEncrypted: inc.isAesEncrypted,
+        previewDataUrl: inc.previewDataUrl,
+      });
+      this.incoming.delete(transferId);
+    }
   }
 
   public async handleSignal(msg: ServerSignalMessage): Promise<void> {
@@ -407,7 +695,7 @@ export class PeerTransferManager {
       return existing;
     }
 
-    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const pc = new RTCPeerConnection(this.rtcConfig);
     this.connections.set(peerId, pc);
 
     pc.onicecandidate = (event) => {
@@ -461,13 +749,13 @@ export class PeerTransferManager {
       }
 
       if (event.data instanceof ArrayBuffer) {
-        await this.handleBinaryChunk(event.data);
+        await this.handleBinaryChunk(peerId, event.data);
         return;
       }
 
       if (event.data instanceof Blob) {
         const buffer = await event.data.arrayBuffer();
-        await this.handleBinaryChunk(buffer);
+        await this.handleBinaryChunk(peerId, buffer);
       }
     };
   }
@@ -480,6 +768,26 @@ export class PeerTransferManager {
     if (!msg) return;
 
     switch (msg.kind) {
+      case 'text-share': {
+        this.callbacks.onTransferUpdate({
+          transferId: msg.transferId,
+          peerId,
+          peerName: this.callbacks.getPeerName(peerId),
+          itemKind: 'text',
+          direction: 'receive',
+          fileName: 'Text message',
+          fileSize: new TextEncoder().encode(msg.text).length,
+          mimeType: 'text/plain',
+          progress: 100,
+          bytesTransferred: msg.text.length,
+          speedBps: 0,
+          status: 'completed',
+          isAesEncrypted: false,
+          textContent: msg.text,
+        });
+        break;
+      }
+
       case 'file-offer': {
         const passphrase = this.callbacks.getPairingPassphrase();
         let aesKey: CryptoKey | null = null;
@@ -490,24 +798,34 @@ export class PeerTransferManager {
         const state: IncomingTransferState = {
           transferId: msg.transferId,
           peerId,
+          swarmId: msg.swarmId,
+          swarmPeers: msg.swarmPeers ?? [],
           name: msg.name,
           size: msg.size,
           mimeType: msg.mimeType,
+          chunkSize: msg.chunkSize || DEFAULT_CHUNK_SIZE,
           totalChunks: msg.totalChunks,
-          receivedChunks: [],
+          receivedChunks: new Array<Uint8Array | undefined>(msg.totalChunks),
+          receivedIndices: new Set<number>(),
           receivedBytes: 0,
+          opfsWriter: null,
           aesKey,
           isAesEncrypted: Boolean(aesKey),
           previewDataUrl: msg.previewDataUrl,
           startedAt: Date.now(),
           accepted: false,
+          isCompleted: false,
         };
         this.incoming.set(msg.transferId, state);
+        if (msg.swarmId) {
+          this.swarmToIncomingId.set(msg.swarmId, msg.transferId);
+        }
 
         this.callbacks.onTransferUpdate({
           transferId: msg.transferId,
           peerId,
           peerName: this.callbacks.getPeerName(peerId),
+          itemKind: 'file',
           direction: 'receive',
           fileName: msg.name,
           fileSize: msg.size,
@@ -517,6 +835,7 @@ export class PeerTransferManager {
           speedBps: 0,
           status: 'waiting-accept',
           isAesEncrypted: state.isAesEncrypted,
+          isSwarm: Boolean(msg.swarmId),
           previewDataUrl: msg.previewDataUrl,
         });
         break;
@@ -524,10 +843,27 @@ export class PeerTransferManager {
 
       case 'file-accept': {
         const out = this.outgoing.get(msg.transferId);
-        if (out) {
-          out.startedAt = Date.now();
-          await this.streamFileChunks(out);
+        if (!out) return;
+
+        if (out.swarmGroupId) {
+          const swarm = this.swarms.get(out.swarmGroupId);
+          if (swarm) {
+            if (!swarm.acceptedPeerIds.includes(out.peerId)) {
+              swarm.acceptedPeerIds.push(out.peerId);
+            }
+            if (!swarm.isStreaming) {
+              swarm.isStreaming = true;
+              swarm.startedAt = Date.now();
+              window.setTimeout(() => {
+                void this.streamSwarmChunks(swarm);
+              }, 300);
+            }
+            return;
+          }
         }
+
+        out.startedAt = Date.now();
+        await this.streamFileChunks(out);
         break;
       }
 
@@ -538,6 +874,7 @@ export class PeerTransferManager {
           transferId: out.transferId,
           peerId: out.peerId,
           peerName: this.callbacks.getPeerName(out.peerId),
+          itemKind: 'file',
           direction: 'send',
           fileName: out.file.name,
           fileSize: out.file.size,
@@ -547,37 +884,67 @@ export class PeerTransferManager {
           speedBps: 0,
           status: 'declined',
           isAesEncrypted: out.isAesEncrypted,
+          previewDataUrl: out.previewDataUrl,
         });
         this.outgoing.delete(msg.transferId);
         break;
       }
 
+      case 'file-cancel': {
+        this.cancelledIds.add(msg.transferId);
+        const out = this.outgoing.get(msg.transferId);
+        if (out) {
+          this.callbacks.onTransferUpdate({
+            transferId: out.transferId,
+            peerId: out.peerId,
+            peerName: this.callbacks.getPeerName(out.peerId),
+            itemKind: 'file',
+            direction: 'send',
+            fileName: out.file.name,
+            fileSize: out.file.size,
+            mimeType: out.file.type || 'application/octet-stream',
+            progress: 0,
+            bytesTransferred: 0,
+            speedBps: 0,
+            status: 'cancelled',
+            isAesEncrypted: out.isAesEncrypted,
+            previewDataUrl: out.previewDataUrl,
+          });
+          this.outgoing.delete(msg.transferId);
+        }
+
+        const inc = this.incoming.get(msg.transferId);
+        if (inc) {
+          void inc.opfsWriter?.abort();
+          if (inc.swarmId) {
+            this.swarmToIncomingId.delete(inc.swarmId);
+          }
+          this.callbacks.onTransferUpdate({
+            transferId: inc.transferId,
+            peerId: inc.peerId,
+            peerName: this.callbacks.getPeerName(inc.peerId),
+            itemKind: 'file',
+            direction: 'receive',
+            fileName: inc.name,
+            fileSize: inc.size,
+            mimeType: inc.mimeType,
+            progress: 0,
+            bytesTransferred: inc.receivedBytes,
+            speedBps: 0,
+            status: 'cancelled',
+            isAesEncrypted: inc.isAesEncrypted,
+            previewDataUrl: inc.previewDataUrl,
+          });
+          this.incoming.delete(msg.transferId);
+        }
+        break;
+      }
+
       case 'file-complete': {
         const inc = this.incoming.get(msg.transferId);
-        if (!inc) return;
-        const blobParts = inc.receivedChunks.map(
-          (chunk) => chunk.buffer as ArrayBuffer,
-        );
-        const blob = new Blob(blobParts, { type: inc.mimeType });
-        const downloadUrl = URL.createObjectURL(blob);
-
-        this.callbacks.onTransferUpdate({
-          transferId: inc.transferId,
-          peerId: inc.peerId,
-          peerName: this.callbacks.getPeerName(inc.peerId),
-          direction: 'receive',
-          fileName: inc.name,
-          fileSize: inc.size,
-          mimeType: inc.mimeType,
-          progress: 100,
-          bytesTransferred: inc.size,
-          speedBps: this.computeSpeed(inc.size, inc.startedAt),
-          status: 'completed',
-          isAesEncrypted: inc.isAesEncrypted,
-          previewDataUrl: inc.previewDataUrl,
-          downloadUrl,
-        });
-        this.incoming.delete(msg.transferId);
+        if (inc && !inc.isCompleted && inc.size === 0) {
+          await this.finalizeIncomingTransfer(inc);
+        }
         break;
       }
     }
@@ -593,21 +960,122 @@ export class PeerTransferManager {
     return Math.max(DEFAULT_CHUNK_SIZE, capped);
   }
 
-  private async streamFileChunks(state: OutgoingTransferState): Promise<void> {
-    const channel = this.channels.get(state.peerId);
-    if (!channel || channel.readyState !== 'open') return;
-
-    const chunkSize = this.getEffectiveChunkSize(state.peerId);
+  private encodeFrame(
+    id: string,
+    chunkIndex: number,
+    payload: Uint8Array,
+  ): ArrayBuffer {
     const encoder = new TextEncoder();
-    const idBytes = encoder.encode(state.transferId);
-    let offset = 0;
+    const idBytes = encoder.encode(id);
+    const frame = new Uint8Array(FRAME_HEADER_LEN + payload.length);
+    frame.set(idBytes, 0);
+    const view = new DataView(frame.buffer);
+    view.setUint32(TRANSFER_ID_LEN, chunkIndex, false);
+    frame.set(payload, FRAME_HEADER_LEN);
+    return frame.buffer;
+  }
 
-    while (offset < state.file.size) {
+  private async streamSwarmChunks(swarm: SwarmGroupState): Promise<void> {
+    const encoder = new TextEncoder();
+    const swarmIdBytes = encoder.encode(swarm.swarmId);
+
+    for (let chunkIndex = 0; chunkIndex < swarm.totalChunks; chunkIndex += 1) {
+      const activePeers = swarm.acceptedPeerIds.filter((pid) => {
+        const tid = swarm.memberTransferIds.get(pid);
+        return tid ? !this.cancelledIds.has(tid) : false;
+      });
+      if (activePeers.length === 0) break;
+
+      const targetPeerId = activePeers[chunkIndex % activePeers.length];
+      const channel = this.channels.get(targetPeerId);
+      if (!channel || channel.readyState !== 'open') continue;
+
       if (channel.bufferedAmount > BUFFER_HIGH_WATER) {
         await this.waitForBufferDrain(channel);
       }
 
-      const sliceEnd = Math.min(offset + chunkSize, state.file.size);
+      const start = chunkIndex * swarm.chunkSize;
+      const end = Math.min(start + swarm.chunkSize, swarm.file.size);
+      const rawSlice = new Uint8Array(
+        await swarm.file.slice(start, end).arrayBuffer(),
+      );
+      const payload = swarm.aesKey
+        ? await encryptChunk(swarm.aesKey, rawSlice)
+        : rawSlice;
+
+      const frame = new Uint8Array(FRAME_HEADER_LEN + payload.length);
+      frame.set(swarmIdBytes, 0);
+      new DataView(frame.buffer).setUint32(TRANSFER_ID_LEN, chunkIndex, false);
+      frame.set(payload, FRAME_HEADER_LEN);
+      channel.send(frame.buffer);
+
+      const progress = Math.round(((chunkIndex + 1) / swarm.totalChunks) * 100);
+      for (const peerId of activePeers) {
+        const tid = swarm.memberTransferIds.get(peerId);
+        if (!tid) continue;
+        this.callbacks.onTransferUpdate({
+          transferId: tid,
+          peerId,
+          peerName: this.callbacks.getPeerName(peerId),
+          itemKind: 'file',
+          direction: 'send',
+          fileName: swarm.file.name,
+          fileSize: swarm.file.size,
+          mimeType: swarm.file.type || 'application/octet-stream',
+          progress,
+          bytesTransferred: end,
+          speedBps: this.computeSpeed(end, swarm.startedAt),
+          status: 'transferring',
+          isAesEncrypted: swarm.isAesEncrypted,
+          isSwarm: true,
+          previewDataUrl: swarm.previewDataUrl,
+        });
+      }
+    }
+
+    for (const [peerId, tid] of swarm.memberTransferIds.entries()) {
+      if (this.cancelledIds.has(tid)) continue;
+      if (!swarm.acceptedPeerIds.includes(peerId)) continue;
+      this.callbacks.onTransferUpdate({
+        transferId: tid,
+        peerId,
+        peerName: this.callbacks.getPeerName(peerId),
+        itemKind: 'file',
+        direction: 'send',
+        fileName: swarm.file.name,
+        fileSize: swarm.file.size,
+        mimeType: swarm.file.type || 'application/octet-stream',
+        progress: 100,
+        bytesTransferred: swarm.file.size,
+        speedBps: this.computeSpeed(swarm.file.size, swarm.startedAt),
+        status: 'completed',
+        isAesEncrypted: swarm.isAesEncrypted,
+        isSwarm: true,
+        previewDataUrl: swarm.previewDataUrl,
+      });
+      this.outgoing.delete(tid);
+    }
+
+    this.swarms.delete(swarm.swarmId);
+  }
+
+  private async streamFileChunks(state: OutgoingTransferState): Promise<void> {
+    const channel = this.channels.get(state.peerId);
+    if (!channel || channel.readyState !== 'open') return;
+
+    let offset = 0;
+    let chunkIndex = 0;
+
+    while (offset < state.file.size) {
+      if (this.cancelledIds.has(state.transferId)) {
+        return;
+      }
+
+      if (channel.bufferedAmount > BUFFER_HIGH_WATER) {
+        await this.waitForBufferDrain(channel);
+      }
+
+      const sliceEnd = Math.min(offset + state.chunkSize, state.file.size);
       const rawSlice = new Uint8Array(
         await state.file.slice(offset, sliceEnd).arrayBuffer(),
       );
@@ -615,12 +1083,15 @@ export class PeerTransferManager {
         ? await encryptChunk(state.aesKey, rawSlice)
         : rawSlice;
 
-      const frame = new Uint8Array(TRANSFER_ID_LEN + payload.length);
-      frame.set(idBytes, 0);
-      frame.set(payload, TRANSFER_ID_LEN);
+      const frameBuffer = this.encodeFrame(
+        state.transferId,
+        chunkIndex,
+        payload,
+      );
+      channel.send(frameBuffer);
 
-      channel.send(frame.buffer);
       offset = sliceEnd;
+      chunkIndex += 1;
 
       const progress =
         state.file.size === 0
@@ -631,6 +1102,7 @@ export class PeerTransferManager {
         transferId: state.transferId,
         peerId: state.peerId,
         peerName: this.callbacks.getPeerName(state.peerId),
+        itemKind: 'file',
         direction: 'send',
         fileName: state.file.name,
         fileSize: state.file.size,
@@ -644,6 +1116,10 @@ export class PeerTransferManager {
       });
     }
 
+    if (this.cancelledIds.has(state.transferId)) {
+      return;
+    }
+
     const completeMsg: FileCompleteControl = {
       kind: 'file-complete',
       transferId: state.transferId,
@@ -654,6 +1130,7 @@ export class PeerTransferManager {
       transferId: state.transferId,
       peerId: state.peerId,
       peerName: this.callbacks.getPeerName(state.peerId),
+      itemKind: 'file',
       direction: 'send',
       fileName: state.file.name,
       fileSize: state.file.size,
@@ -669,29 +1146,65 @@ export class PeerTransferManager {
     this.outgoing.delete(state.transferId);
   }
 
-  private async handleBinaryChunk(buffer: ArrayBuffer): Promise<void> {
-    if (buffer.byteLength <= TRANSFER_ID_LEN) return;
+  private async handleBinaryChunk(
+    fromPeerId: string,
+    buffer: ArrayBuffer,
+  ): Promise<void> {
+    if (buffer.byteLength <= FRAME_HEADER_LEN) return;
     const view = new Uint8Array(buffer);
     const decoder = new TextDecoder();
-    const transferId = decoder.decode(view.slice(0, TRANSFER_ID_LEN));
-    const inc = this.incoming.get(transferId);
-    if (!inc || !inc.accepted) return;
+    const frameId = decoder.decode(view.slice(0, TRANSFER_ID_LEN));
+    const chunkIndex = new DataView(buffer).getUint32(TRANSFER_ID_LEN, false);
 
-    const rawPayload = view.slice(TRANSFER_ID_LEN);
+    const directIncoming = this.incoming.get(frameId);
+    const mappedSwarmIncomingId = this.swarmToIncomingId.get(frameId);
+    const inc =
+      directIncoming ??
+      (mappedSwarmIncomingId ? this.incoming.get(mappedSwarmIncomingId) : undefined);
+
+    if (!inc || !inc.accepted || inc.isCompleted) return;
+    if (this.cancelledIds.has(inc.transferId)) return;
+    if (inc.receivedIndices.has(chunkIndex)) return;
+
+    inc.receivedIndices.add(chunkIndex);
+    const rawPayload = view.slice(FRAME_HEADER_LEN);
+
+    // If this chunk arrived directly from the original sender in Swarm mode, relay to peer swarm members
+    if (
+      inc.swarmId &&
+      frameId === inc.swarmId &&
+      fromPeerId === inc.peerId &&
+      inc.swarmPeers.length > 0
+    ) {
+      for (const swarmPeerId of inc.swarmPeers) {
+        const peerChannel = this.channels.get(swarmPeerId);
+        if (peerChannel && peerChannel.readyState === 'open') {
+          peerChannel.send(buffer);
+        }
+      }
+    }
+
     const plainBytes = inc.aesKey
       ? await decryptChunk(inc.aesKey, rawPayload)
       : rawPayload;
 
-    inc.receivedChunks.push(plainBytes);
+    if (inc.opfsWriter) {
+      await inc.opfsWriter.writeAt(chunkIndex * inc.chunkSize, plainBytes);
+    } else {
+      inc.receivedChunks[chunkIndex] = plainBytes;
+    }
     inc.receivedBytes += plainBytes.byteLength;
 
     const progress =
-      inc.size === 0 ? 100 : Math.min(99, Math.round((inc.receivedBytes / inc.size) * 100));
+      inc.size === 0
+        ? 100
+        : Math.min(99, Math.round((inc.receivedIndices.size / inc.totalChunks) * 100));
 
     this.callbacks.onTransferUpdate({
       transferId: inc.transferId,
       peerId: inc.peerId,
       peerName: this.callbacks.getPeerName(inc.peerId),
+      itemKind: 'file',
       direction: 'receive',
       fileName: inc.name,
       fileSize: inc.size,
@@ -701,8 +1214,56 @@ export class PeerTransferManager {
       speedBps: this.computeSpeed(inc.receivedBytes, inc.startedAt),
       status: 'transferring',
       isAesEncrypted: inc.isAesEncrypted,
+      isSwarm: Boolean(inc.swarmId),
       previewDataUrl: inc.previewDataUrl,
     });
+
+    if (inc.receivedIndices.size >= inc.totalChunks) {
+      await this.finalizeIncomingTransfer(inc);
+    }
+  }
+
+  private async finalizeIncomingTransfer(
+    inc: IncomingTransferState,
+  ): Promise<void> {
+    if (inc.isCompleted) return;
+    inc.isCompleted = true;
+
+    let downloadUrl: string;
+    if (inc.opfsWriter) {
+      const diskFile = await inc.opfsWriter.finalize(inc.mimeType, inc.name);
+      downloadUrl = URL.createObjectURL(diskFile);
+    } else {
+      const blobParts = inc.receivedChunks
+        .filter((chunk): chunk is Uint8Array => Boolean(chunk))
+        .map((chunk) => chunk.buffer as ArrayBuffer);
+      const blob = new Blob(blobParts, { type: inc.mimeType });
+      downloadUrl = URL.createObjectURL(blob);
+    }
+
+    if (inc.swarmId) {
+      this.swarmToIncomingId.delete(inc.swarmId);
+    }
+
+    this.callbacks.onTransferUpdate({
+      transferId: inc.transferId,
+      peerId: inc.peerId,
+      peerName: this.callbacks.getPeerName(inc.peerId),
+      itemKind: 'file',
+      direction: 'receive',
+      fileName: inc.name,
+      fileSize: inc.size,
+      mimeType: inc.mimeType,
+      progress: 100,
+      bytesTransferred: inc.size,
+      speedBps: this.computeSpeed(inc.size, inc.startedAt),
+      status: 'completed',
+      isAesEncrypted: inc.isAesEncrypted,
+      isSwarm: Boolean(inc.swarmId),
+      previewDataUrl: inc.previewDataUrl,
+      downloadUrl,
+    });
+    this.incoming.delete(inc.transferId);
   }
 
   private waitForBufferDrain(channel: RTCDataChannel): Promise<void> {

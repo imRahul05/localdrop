@@ -2,6 +2,7 @@
 
 import { useRef, useState } from 'react';
 import { Check, KeyRound, Laptop, Smartphone, Tablet } from 'lucide-react';
+import { extractFilesFromDrop } from '@/lib/zip';
 import type { PeerDevice } from '@/types/signaling';
 
 interface PeerCardProps {
@@ -46,12 +47,14 @@ export function PeerCard({
     }
   }
 
-  function handleDrop(event: React.DragEvent<HTMLButtonElement>): void {
+  async function handleDrop(
+    event: React.DragEvent<HTMLButtonElement>,
+  ): Promise<void> {
     event.preventDefault();
     setIsDragging(false);
-    const dropped = event.dataTransfer.files;
-    if (dropped && dropped.length > 0) {
-      onSendFiles(peer.id, Array.from(dropped));
+    const extracted = await extractFilesFromDrop(event.dataTransfer);
+    if (extracted.length > 0) {
+      onSendFiles(peer.id, extracted);
     }
   }
 
@@ -93,7 +96,7 @@ export function PeerCard({
           setIsDragging(true);
         }}
         onDragLeave={() => setIsDragging(false)}
-        onDrop={handleDrop}
+        onDrop={(event) => void handleDrop(event)}
         className="group relative flex flex-col items-center gap-2.5 rounded-2xl p-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
       >
         <div
