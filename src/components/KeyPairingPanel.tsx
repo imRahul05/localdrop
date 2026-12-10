@@ -41,14 +41,14 @@ export function KeyPairingPanel({
   }
 
   return (
-    <section className="animate-float-in w-full rounded-2xl border border-white/10 bg-[#12161c] p-5">
+    <section className="animate-float-in w-full rounded-[20px] border border-[var(--border-subtle)] bg-[var(--bg-surface-solid)] p-5 shadow-sm">
       <div className="flex items-start justify-between gap-3">
         <div>
-          <h2 className="flex items-center gap-2 text-sm font-semibold text-[#f3f5f8]">
-            <KeyRound className="h-4 w-4 text-blue-400" />
+          <h2 className="flex items-center gap-2 font-display text-base font-semibold text-[var(--text-primary)]">
+            <KeyRound className="h-4 w-4 text-blue-500" />
             Pair across different networks
           </h2>
-          <p className="mt-1 text-xs text-[#8b95a5]">
+          <p className="mt-1 text-xs text-[var(--text-muted)]">
             Generate a one-time key or enter a friend&apos;s code to connect
             over the internet with end-to-end encryption.
           </p>
@@ -56,21 +56,21 @@ export function KeyPairingPanel({
       </div>
 
       {activeKey ? (
-        <div className="mt-4 flex flex-col items-center justify-between gap-5 rounded-xl border border-blue-500/25 bg-blue-500/[0.04] p-4 sm:flex-row">
+        <div className="mt-4 flex flex-col items-center justify-between gap-5 rounded-xl border border-blue-500/25 bg-blue-500/[0.05] p-4 sm:flex-row">
           <div className="space-y-2 text-center sm:text-left">
-            <p className="text-xs text-[#8b95a5]">Active pairing key</p>
-            <p className="font-mono text-3xl font-semibold tracking-widest text-white">
+            <p className="text-xs text-[var(--text-muted)]">Active pairing key</p>
+            <p className="font-mono text-3xl font-semibold tracking-widest text-[var(--text-primary)]">
               {activeKey}
             </p>
             <div className="flex flex-wrap justify-center gap-2 pt-1 sm:justify-start">
               <button
                 type="button"
                 onClick={() => void handleCopyLink()}
-                className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.08] px-3.5 py-1.5 text-xs font-medium text-[#f3f5f8] transition-colors hover:bg-white/[0.14]"
+                className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-subtle)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
               >
                 {isCopied ? (
                   <>
-                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                    <Check className="h-3.5 w-3.5 text-emerald-500" />
                     Copied link
                   </>
                 ) : (
@@ -83,7 +83,7 @@ export function KeyPairingPanel({
               <button
                 type="button"
                 onClick={onLeaveKey}
-                className="inline-flex items-center gap-1.5 rounded-full border border-white/10 px-3.5 py-1.5 text-xs font-medium text-[#8b95a5] transition-colors hover:bg-white/[0.06] hover:text-[#f3f5f8]"
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <LogOut className="h-3.5 w-3.5" />
                 Leave
@@ -100,7 +100,7 @@ export function KeyPairingPanel({
           <button
             type="button"
             onClick={onCreateKey}
-            className="flex items-center justify-center gap-2 rounded-xl bg-blue-500 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-400"
+            className="flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-blue-500"
           >
             <Sparkles className="h-4 w-4" />
             Generate pairing key
@@ -114,11 +114,11 @@ export function KeyPairingPanel({
               value={inputKey}
               onChange={(event) => setInputKey(event.target.value)}
               maxLength={7}
-              className="w-full rounded-xl border border-white/10 bg-[#090b0e] px-3.5 py-2.5 font-mono text-sm text-[#f3f5f8] placeholder:font-sans placeholder:text-[#8b95a5]/60 focus:border-blue-500 focus:outline-none"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3.5 py-2.5 font-mono text-sm text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-blue-500 focus:outline-none"
             />
             <button
               type="submit"
-              className="shrink-0 rounded-xl bg-white/[0.08] px-4 py-2.5 text-sm font-medium text-[#f3f5f8] transition-colors hover:bg-white/[0.14]"
+              className="shrink-0 rounded-xl bg-[var(--bg-subtle)] px-4 py-2.5 text-sm font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
             >
               Join
             </button>

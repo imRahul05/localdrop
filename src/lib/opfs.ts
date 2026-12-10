@@ -11,6 +11,24 @@ export function isOpfsSupported(): boolean {
   );
 }
 
+export async function cleanupStaleOpfsFiles(): Promise<void> {
+  if (!isOpfsSupported()) return;
+  try {
+    const root = await navigator.storage.getDirectory();
+    const dirWithIter = root as FileSystemDirectoryHandle & {
+      keys?: () => AsyncIterable<string>;
+    };
+    if (typeof dirWithIter.keys !== 'function') return;
+    for await (const name of dirWithIter.keys()) {
+      if (name.startsWith('localdrop-') && name.endsWith('.part')) {
+        await root.removeEntry(name).catch(() => undefined);
+      }
+    }
+  } catch {
+    // Ignore storage access errors in private browsing modes
+  }
+}
+
 export async function createOpfsWriter(
   transferId: string,
 ): Promise<OpfsFileWriter | null> {

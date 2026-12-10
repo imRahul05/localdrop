@@ -12,6 +12,7 @@ import {
   Lock,
   MessageSquareText,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { FileTransferItem } from '@/lib/webrtc';
@@ -23,6 +24,7 @@ interface TransferListProps {
   onCancel: (transferId: string) => void;
   onAcceptAll: (transferIds: string[]) => void;
   onDeclineAll: (transferIds: string[]) => void;
+  onClearFinished: () => void;
   onOpenMiniGame?: () => void;
 }
 
@@ -37,6 +39,15 @@ function formatBytes(bytes: number): string {
   return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
 }
 
+function formatEta(remainingBytes: number, speedBps: number): string {
+  if (speedBps <= 0 || remainingBytes <= 0) return '';
+  const seconds = Math.max(1, Math.round(remainingBytes / speedBps));
+  if (seconds < 60) return `~${seconds} s left`;
+  const mins = Math.floor(seconds / 60);
+  const remSec = seconds % 60;
+  return `~${mins}m ${remSec}s left`;
+}
+
 function isHttpUrl(value: string): boolean {
   return /^https?:\/\/\S+$/i.test(value.trim());
 }
@@ -48,6 +59,7 @@ export function TransferList({
   onCancel,
   onAcceptAll,
   onDeclineAll,
+  onClearFinished,
   onOpenMiniGame,
 }: TransferListProps) {
   const [revealedIds, setRevealedIds] = useState<string[]>([]);
@@ -57,6 +69,13 @@ export function TransferList({
 
   const hasActiveTransfer = transfers.some(
     (item) => item.status === 'transferring',
+  );
+  const hasFinishedItems = transfers.some(
+    (item) =>
+      item.status === 'completed' ||
+      item.status === 'declined' ||
+      item.status === 'cancelled' ||
+      item.status === 'error',
   );
 
   const pendingIncoming = transfers.filter(
@@ -129,14 +148,18 @@ export function TransferList({
         </div>
       ) : null}
 
-      {pendingIncoming.length >= 2 || completedDownloads.length >= 2 ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/10 bg-[#12161c]/95 px-4 py-3">
-          <span className="text-xs font-medium text-[#8b95a5]">
+      {pendingIncoming.length >= 2 ||
+      completedDownloads.length >= 2 ||
+      hasFinishedItems ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[20px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 shadow-sm">
+          <span className="text-xs font-medium text-[var(--text-muted)]">
             {pendingIncoming.length >= 2
               ? `${pendingIncoming.length} incoming files (${formatBytes(
                   pendingIncoming.reduce((sum, item) => sum + item.fileSize, 0),
                 )})`
-              : `${completedDownloads.length} files ready to save`}
+              : completedDownloads.length >= 2
+                ? `${completedDownloads.length} files ready to save`
+                : 'Transfer history'}
           </span>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -147,7 +170,7 @@ export function TransferList({
                   onClick={() =>
                     onDeclineAll(pendingIncoming.map((item) => item.transferId))
                   }
-                  className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-[#f3f5f8] transition-colors hover:bg-white/[0.08]"
+                  className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-white/[0.08]"
                 >
                   <X className="h-3.5 w-3.5" />
                   Decline All
@@ -175,6 +198,17 @@ export function TransferList({
                 Save All ({completedDownloads.length})
               </button>
             ) : null}
+
+            {hasFinishedItems ? (
+              <button
+                type="button"
+                onClick={onClearFinished}
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+              >
+                <Trash2 className="h-3 w-3" />
+                Clear
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -186,19 +220,19 @@ export function TransferList({
           return (
             <div
               key={item.transferId}
-              className="rounded-2xl border border-white/10 bg-[#12161c]/95 p-4 shadow-2xl shadow-black/40 backdrop-blur-md"
+              className="rounded-[20px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-sm backdrop-blur-md"
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex min-w-0 items-start gap-3">
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-500/15 text-blue-400">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-500/15 text-blue-500">
                     <MessageSquareText className="h-5 w-5" />
                   </div>
                   <div className="min-w-0">
-                    <p className="text-xs text-[#8b95a5]">
+                    <p className="text-xs text-[var(--text-muted)]">
                       {item.direction === 'send' ? 'Sent to' : 'From'}{' '}
                       {item.peerName}
                     </p>
-                    <p className="mt-1 break-all text-sm text-[#f3f5f8]">
+                    <p className="mt-1 break-all text-sm text-[var(--text-primary)]">
                       {item.textContent}
                     </p>
                   </div>
@@ -251,7 +285,7 @@ export function TransferList({
         return (
           <div
             key={item.transferId}
-            className="rounded-2xl border border-white/10 bg-[#12161c]/95 p-4 shadow-2xl shadow-black/40 backdrop-blur-md"
+            className="rounded-[20px] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-sm backdrop-blur-md"
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
@@ -291,15 +325,15 @@ export function TransferList({
                     ) : null}
                   </button>
                 ) : (
-                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-white/[0.05] text-blue-400">
+                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-subtle)] text-blue-500">
                     <FileIcon className="h-5 w-5" />
                   </div>
                 )}
                 <div className="min-w-0">
-                  <p className="truncate text-sm font-medium text-[#f3f5f8]">
+                  <p className="truncate text-sm font-medium text-[var(--text-primary)]">
                     {item.fileName}
                   </p>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[#8b95a5]">
+                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
                     <span>{formatBytes(item.fileSize)}</span>
                     <span>
                       {item.direction === 'send' ? 'to' : 'from'}{' '}
@@ -361,8 +395,8 @@ export function TransferList({
                 ) : null}
 
                 {item.status === 'transferring' ? (
-                  <span className="font-mono text-xs text-blue-400">
-                    {item.progress}% ({formatBytes(item.speedBps)}/s)
+                  <span className="font-mono text-xs text-[#a1a1aa]">
+                    {item.progress}% · {formatBytes(item.speedBps)}/s
                   </span>
                 ) : null}
 
@@ -407,21 +441,24 @@ export function TransferList({
             </div>
 
             {item.status === 'transferring' || item.status === 'completed' ? (
-              <div className="relative mt-3 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
-                <div
-                  className={`h-full transition-all duration-150 ${
-                    item.status === 'completed'
-                      ? 'bg-emerald-500'
-                      : 'bg-blue-500'
-                  }`}
-                  style={{ width: `${item.progress}%` }}
-                />
+              <div className="mt-3 space-y-1.5">
+                <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                  <div
+                    className={`h-full rounded-full transition-all duration-150 ${
+                      item.status === 'completed'
+                        ? 'bg-emerald-500'
+                        : 'animate-ld-bar bg-blue-500'
+                    }`}
+                    style={{ width: `${item.progress}%` }}
+                  />
+                </div>
                 {item.status === 'transferring' ? (
-                  <div className="pointer-events-none absolute inset-0 overflow-hidden">
-                    <span className="animate-packet-1 absolute top-0 h-full w-10 rounded-full bg-white/45 blur-[1px]" />
-                    <span className="animate-packet-2 absolute top-0 h-full w-8 rounded-full bg-sky-200/40 blur-[1px]" />
-                    <span className="animate-packet-3 absolute top-0 h-full w-6 rounded-full bg-white/35 blur-[1px]" />
-                  </div>
+                  <p className="font-mono text-[11px] tracking-wide text-[var(--text-muted)]">
+                    {item.fileName}
+                    {item.speedBps > 0
+                      ? ` · ${formatEta(item.fileSize - item.bytesTransferred, item.speedBps)}`
+                      : ''}
+                  </p>
                 ) : null}
               </div>
             ) : null}

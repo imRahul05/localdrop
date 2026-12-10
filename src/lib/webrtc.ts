@@ -172,6 +172,7 @@ const TRANSFER_ID_LEN = 36;
 const CHUNK_INDEX_LEN = 4;
 const FRAME_HEADER_LEN = TRANSFER_ID_LEN + CHUNK_INDEX_LEN;
 const SWARM_MIN_FILE_BYTES = 524_288;
+const PROGRESS_THROTTLE_MS = 100;
 
 const DEFAULT_RTC_CONFIG: RTCConfiguration = {
   iceServers: [
@@ -217,6 +218,7 @@ export class PeerTransferManager {
   private swarms = new Map<string, SwarmGroupState>();
   private swarmToIncomingId = new Map<string, string>();
   private peerRoutes = new Map<string, ConnectionRoute>();
+  private lastProgressEmit = new Map<string, number>();
   private cancelledIds = new Set<string>();
   private rtcConfig: RTCConfiguration = DEFAULT_RTC_CONFIG;
   private callbacks: PeerTransferCallbacks;
@@ -814,6 +816,12 @@ export class PeerTransferManager {
     };
 
     pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'disconnected') {
+        if (typeof pc.restartIce === 'function') {
+          pc.restartIce();
+        }
+        return;
+      }
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         this.closePeer(peerId);
       }
@@ -1097,6 +1105,16 @@ export class PeerTransferManager {
     return frame.buffer;
   }
 
+  private emitProgressThrottled(item: FileTransferItem): void {
+    const now = Date.now();
+    const prev = this.lastProgressEmit.get(item.transferId) ?? 0;
+    if (item.progress < 100 && now - prev < PROGRESS_THROTTLE_MS) {
+      return;
+    }
+    this.lastProgressEmit.set(item.transferId, now);
+    this.callbacks.onTransferUpdate(item);
+  }
+
   private async streamSwarmChunks(swarm: SwarmGroupState): Promise<void> {
     const encoder = new TextEncoder();
     const swarmIdBytes = encoder.encode(swarm.swarmId);
@@ -1135,7 +1153,7 @@ export class PeerTransferManager {
       for (const peerId of activePeers) {
         const tid = swarm.memberTransferIds.get(peerId);
         if (!tid) continue;
-        this.callbacks.onTransferUpdate({
+        this.emitProgressThrottled({
           transferId: tid,
           peerId,
           peerName: this.callbacks.getPeerName(peerId),
@@ -1223,7 +1241,7 @@ export class PeerTransferManager {
           ? 100
           : Math.round((offset / state.file.size) * 100);
 
-      this.callbacks.onTransferUpdate({
+      this.emitProgressThrottled({
         transferId: state.transferId,
         peerId: state.peerId,
         peerName: this.callbacks.getPeerName(state.peerId),
@@ -1328,7 +1346,7 @@ export class PeerTransferManager {
         ? 100
         : Math.min(99, Math.round((inc.receivedIndices.size / inc.totalChunks) * 100));
 
-    this.callbacks.onTransferUpdate({
+    this.emitProgressThrottled({
       transferId: inc.transferId,
       peerId: inc.peerId,
       peerName: this.callbacks.getPeerName(inc.peerId),
