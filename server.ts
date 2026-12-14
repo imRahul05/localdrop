@@ -21,6 +21,7 @@ interface ConnectedClient {
   deviceKind: DeviceKind;
   os: string;
   browser: string;
+  model: string;
   isAlive: boolean;
   failedKeyAttempts: number[];
 }
@@ -137,6 +138,7 @@ function toPeerDevice(
     deviceKind: client.deviceKind,
     os: client.os,
     browser: client.browser,
+    model: client.model || undefined,
     scope,
   };
 }
@@ -307,6 +309,8 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
       client.deviceKind = msg.deviceKind;
       client.os = msg.os.slice(0, 24);
       client.browser = msg.browser.slice(0, 24);
+      client.model =
+        typeof msg.model === 'string' ? msg.model.trim().slice(0, 32) : '';
       void resolveIceServers().then((iceServers) => {
         sendJson(client.socket, {
           type: 'registered',
@@ -325,6 +329,9 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
 
     case 'rename': {
       client.name = msg.name.slice(0, 40) || client.name;
+      if (typeof msg.model === 'string' && msg.model.trim().length > 0) {
+        client.model = msg.model.trim().slice(0, 32);
+      }
       notifyPeerUpdated(client);
       break;
     }
@@ -464,6 +471,7 @@ async function bootstrap(): Promise<void> {
       deviceKind: 'desktop',
       os: 'Unknown',
       browser: 'Browser',
+      model: '',
       isAlive: true,
       failedKeyAttempts: [],
     };
