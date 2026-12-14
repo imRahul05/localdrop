@@ -9,12 +9,13 @@ export type SignalChannel = 'data' | 'call';
 export type CallControlAction =
   | 'call-ring'
   | 'call-accept'
+  | 'call-join'
   | 'call-decline'
   | 'call-end';
 
 export type CallMediaMode = 'video' | 'audio';
 
-export type CallDeclineReason = 'declined' | 'busy';
+export type CallDeclineReason = 'declined' | 'busy' | 'full';
 
 export interface PeerDevice {
   id: string;
