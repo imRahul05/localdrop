@@ -2,24 +2,29 @@
 
 import { useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   AudioWaveform,
   Check,
   Copy,
+  Info,
   Loader2,
   Lock,
+  Maximize2,
   Mic,
   MicOff,
+  Minimize2,
   Monitor,
   MonitorOff,
   PhoneCall,
   PhoneOff,
   RefreshCw,
   SlidersHorizontal,
+  UserMinus,
   UserPlus,
   Users,
   Video,
   VideoOff,
+  Volume2,
+  VolumeX,
   Wifi,
 } from 'lucide-react';
 import {
@@ -37,6 +42,8 @@ interface VideoCallModalProps {
   availablePeers: PeerDevice[];
   activeKey: string | null;
   onRingPeer: (peerId: string) => void;
+  onRemoveParticipant: (peerId: string) => void;
+  onToggleRemoteMute: (peerId: string) => void;
   onToggleMute: () => void;
   onToggleCamera: () => void;
   onSwitchCamera: () => void;
@@ -49,6 +56,8 @@ interface VideoCallModalProps {
 interface RemoteVideoTileProps {
   participant: CallParticipant;
   isCompact: boolean;
+  onToggleMute: (peerId: string) => void;
+  onRemove: (peerId: string) => void;
 }
 
 const QUALITY_ORDER: VideoQualityPreset[] = [
@@ -97,8 +106,14 @@ function getRouteBadge(route: ConnectionRoute): {
   }
 }
 
-function RemoteVideoTile({ participant, isCompact }: RemoteVideoTileProps) {
+function RemoteVideoTile({
+  participant,
+  isCompact,
+  onToggleMute,
+  onRemove,
+}: RemoteVideoTileProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [isFillMode, setIsFillMode] = useState(false);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -107,6 +122,12 @@ function RemoteVideoTile({ participant, isCompact }: RemoteVideoTileProps) {
       el.srcObject = participant.stream;
     }
   }, [participant.stream]);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.muted = participant.isLocallyMuted;
+  }, [participant.isLocallyMuted]);
 
   const hasVideo = Boolean(
     participant.stream &&
@@ -132,14 +153,72 @@ function RemoteVideoTile({ participant, isCompact }: RemoteVideoTileProps) {
         ref={videoRef}
         autoPlay
         playsInline
+        muted={participant.isLocallyMuted}
         className={`h-full w-full ${
-          isCompact ? 'object-cover' : 'object-contain'
+          isFillMode ? 'object-cover' : 'object-contain'
         } transition-opacity duration-300 ${
           participant.status === 'connected' && hasVideo
             ? 'opacity-100'
             : 'opacity-0'
         }`}
       />
+
+      {/* Per-Participant Controls (Fit/Fill, Mute, Remove) */}
+      <div className="absolute right-3 top-3 z-20 flex items-center gap-1.5">
+        {participant.status === 'connected' && hasVideo ? (
+          <button
+            type="button"
+            onClick={() => setIsFillMode((prev) => !prev)}
+            title={isFillMode ? 'Fit full video (no crop)' : 'Fill frame'}
+            aria-label={isFillMode ? 'Fit full video' : 'Fill frame'}
+            className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/15 bg-black/65 text-zinc-200 backdrop-blur-md transition-colors hover:bg-black/85"
+          >
+            {isFillMode ? (
+              <Minimize2 className="h-3.5 w-3.5" />
+            ) : (
+              <Maximize2 className="h-3.5 w-3.5" />
+            )}
+          </button>
+        ) : null}
+
+        {participant.status === 'connected' ? (
+          <button
+            type="button"
+            onClick={() => onToggleMute(participant.peerId)}
+            title={
+              participant.isLocallyMuted
+                ? `Unmute ${participant.peerName}`
+                : `Mute ${participant.peerName}`
+            }
+            aria-label={
+              participant.isLocallyMuted
+                ? `Unmute ${participant.peerName}`
+                : `Mute ${participant.peerName}`
+            }
+            className={`flex h-8 w-8 items-center justify-center rounded-xl border backdrop-blur-md transition-colors ${
+              participant.isLocallyMuted
+                ? 'border-rose-500/45 bg-rose-500/25 text-rose-200'
+                : 'border-white/15 bg-black/65 text-zinc-200 hover:bg-black/85'
+            }`}
+          >
+            {participant.isLocallyMuted ? (
+              <VolumeX className="h-3.5 w-3.5" />
+            ) : (
+              <Volume2 className="h-3.5 w-3.5" />
+            )}
+          </button>
+        ) : null}
+
+        <button
+          type="button"
+          onClick={() => onRemove(participant.peerId)}
+          title={`Remove ${participant.peerName}`}
+          aria-label={`Remove ${participant.peerName}`}
+          className="flex h-8 w-8 items-center justify-center rounded-xl border border-rose-500/35 bg-black/65 text-rose-300 backdrop-blur-md transition-colors hover:bg-rose-600/35 hover:text-white"
+        >
+          <UserMinus className="h-3.5 w-3.5" />
+        </button>
+      </div>
 
       {participant.status !== 'connected' || !hasVideo ? (
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 px-4 text-center">
@@ -166,9 +245,16 @@ function RemoteVideoTile({ participant, isCompact }: RemoteVideoTileProps) {
 
       {/* Tile Overlay Labels */}
       <div className="pointer-events-none absolute inset-x-3 bottom-3 flex flex-wrap items-center justify-between gap-2">
-        <span className="rounded-lg bg-black/65 px-2.5 py-1 text-xs font-medium text-white backdrop-blur-md">
-          {participant.peerName}
-        </span>
+        <div className="flex items-center gap-1.5">
+          <span className="rounded-lg bg-black/65 px-2.5 py-1 text-xs font-medium text-white backdrop-blur-md">
+            {participant.peerName}
+          </span>
+          {participant.isLocallyMuted ? (
+            <span className="rounded-lg bg-rose-500/25 px-2 py-1 font-mono text-[10px] text-rose-200 backdrop-blur-md">
+              Muted
+            </span>
+          ) : null}
+        </div>
 
         {participant.status === 'connected' ? (
           <div className="flex items-center gap-1.5">
@@ -196,6 +282,8 @@ export function VideoCallModal({
   availablePeers,
   activeKey,
   onRingPeer,
+  onRemoveParticipant,
+  onToggleRemoteMute,
   onToggleMute,
   onToggleCamera,
   onSwitchCamera,
@@ -352,12 +440,13 @@ export function VideoCallModal({
         </div>
       </header>
 
-      {/* TURN Quota Guard Notice */}
-      {call.isTurnBitrateGuarded ? (
-        <div className="relative z-20 mx-auto mt-1 flex items-center gap-2 rounded-full border border-amber-500/35 bg-amber-500/15 px-3.5 py-1.5 text-[11px] text-amber-200 backdrop-blur-md">
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+      {/* TURN Info Notice (Non-throttling) */}
+      {call.isTurnRelayed ? (
+        <div className="relative z-20 mx-auto mt-1 flex items-center gap-2 rounded-full border border-amber-500/30 bg-amber-500/10 px-3.5 py-1 text-[11px] text-amber-200 backdrop-blur-md">
+          <Info className="h-3.5 w-3.5 shrink-0 text-amber-400" />
           <span>
-            TURN relay active — capped at 900 kbps to protect relay bandwidth.
+            TURN relay active (strict ISP/mobile NAT) · full quality presets
+            available
           </span>
         </div>
       ) : null}
@@ -427,6 +516,8 @@ export function VideoCallModal({
                 key={participant.peerId}
                 participant={participant}
                 isCompact
+                onToggleMute={onToggleRemoteMute}
+                onRemove={onRemoveParticipant}
               />
             ))}
 
@@ -450,6 +541,8 @@ export function VideoCallModal({
             <RemoteVideoTile
               participant={call.participants[0]}
               isCompact={false}
+              onToggleMute={onToggleRemoteMute}
+              onRemove={onRemoveParticipant}
             />
 
             <div className="absolute bottom-4 right-4 z-20 h-36 w-24 overflow-hidden rounded-2xl border border-white/20 bg-zinc-900 shadow-2xl sm:h-40 sm:w-56">
