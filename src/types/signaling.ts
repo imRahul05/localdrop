@@ -23,6 +23,7 @@ export interface PeerDevice {
   deviceKind: DeviceKind;
   os: string;
   browser: string;
+  model?: string;
   scope: RoomScope;
 }
 
@@ -40,11 +41,13 @@ export interface RegisterPayload {
   deviceKind: DeviceKind;
   os: string;
   browser: string;
+  model?: string;
 }
 
 export interface RenamePayload {
   type: 'rename';
   name: string;
+  model?: string;
 }
 
 export interface CreateKeyPayload {

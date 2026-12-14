@@ -23,6 +23,7 @@ import { TransferList } from '@/components/TransferList';
 import { TransferMiniGame } from '@/components/TransferMiniGame';
 import { VideoCallModal } from '@/components/VideoCallModal';
 import {
+  detectDeviceModelHint,
   detectDeviceProfile,
   saveDeviceName,
   type LocalDeviceProfile,
@@ -234,8 +235,28 @@ export default function HomePage() {
             deviceKind: profileRef.current.deviceKind,
             os: profileRef.current.os,
             browser: profileRef.current.browser,
+            model: profileRef.current.model,
           } satisfies ClientMessage),
         );
+
+        void detectDeviceModelHint().then((model) => {
+          if (!model || isUnmounted) return;
+          const updated: LocalDeviceProfile = {
+            ...profileRef.current,
+            model,
+          };
+          profileRef.current = updated;
+          setDeviceProfile(updated);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'rename',
+                name: updated.name,
+                model,
+              } satisfies ClientMessage),
+            );
+          }
+        });
 
         const urlParams = new URLSearchParams(window.location.search);
         const keyFromUrl = urlParams.get('key');
