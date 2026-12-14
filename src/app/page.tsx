@@ -49,6 +49,22 @@ type ConnectionStatus = 'connecting' | 'connected' | 'disconnected';
 type ThemeMode = 'dark' | 'light';
 
 const THEME_STORAGE_KEY = 'localdrop_theme';
+const TAB_CLIENT_ID_KEY = 'localdrop_tab_client_id';
+
+function getOrCreateTabClientId(): string {
+  try {
+    const existing = window.sessionStorage.getItem(TAB_CLIENT_ID_KEY);
+    if (existing) return existing;
+    const created =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    window.sessionStorage.setItem(TAB_CLIENT_ID_KEY, created);
+    return created;
+  } catch {
+    return `tab-${Date.now()}`;
+  }
+}
 
 const SSR_SAFE_PROFILE: LocalDeviceProfile = {
   name: 'My Device',
@@ -213,6 +229,7 @@ export default function HomePage() {
         ws.send(
           JSON.stringify({
             type: 'register',
+            clientId: getOrCreateTabClientId(),
             name: profileRef.current.name,
             deviceKind: profileRef.current.deviceKind,
             os: profileRef.current.os,
@@ -921,6 +938,12 @@ export default function HomePage() {
           availablePeers={peers}
           activeKey={activeKey}
           onRingPeer={(peerId) => callControllerRef.current?.ringPeer(peerId)}
+          onRemoveParticipant={(peerId) =>
+            callControllerRef.current?.removeParticipant(peerId)
+          }
+          onToggleRemoteMute={(peerId) =>
+            callControllerRef.current?.toggleRemoteMute(peerId)
+          }
           onToggleMute={() => callControllerRef.current?.toggleMute()}
           onToggleCamera={() =>
             void callControllerRef.current?.toggleCamera()

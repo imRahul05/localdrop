@@ -13,6 +13,7 @@ import type {
 
 interface ConnectedClient {
   id: string;
+  clientKey: string | null;
   socket: WebSocket;
   lanGroup: string;
   keyRoom: string | null;
@@ -284,6 +285,24 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
 
   switch (msg.type) {
     case 'register': {
+      const incomingKey =
+        typeof msg.clientId === 'string' && msg.clientId.trim().length > 0
+          ? msg.clientId.trim().slice(0, 64)
+          : null;
+
+      if (incomingKey) {
+        client.clientKey = incomingKey;
+        for (const existing of Array.from(clients.values())) {
+          if (existing.id !== client.id && existing.clientKey === incomingKey) {
+            const oldGroup = existing.lanGroup;
+            leaveCurrentKeyRoom(existing);
+            clients.delete(existing.id);
+            notifyPeerLeftLan(existing.id, oldGroup);
+            existing.socket.terminate();
+          }
+        }
+      }
+
       client.name = msg.name.slice(0, 40) || 'Unnamed Device';
       client.deviceKind = msg.deviceKind;
       client.os = msg.os.slice(0, 24);
@@ -437,6 +456,7 @@ async function bootstrap(): Promise<void> {
 
     const client: ConnectedClient = {
       id,
+      clientKey: null,
       socket,
       lanGroup,
       keyRoom: null,

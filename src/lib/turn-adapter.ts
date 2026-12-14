@@ -35,8 +35,8 @@ const meteredAdapter: TurnAdapter = {
   name: 'metered',
   getIceServers: async (): Promise<IceServerConfig[]> => {
     const servers: IceServerConfig[] = [
-      { urls: 'stun:stun.relay.metered.ca:80' },
       ...BASE_STUN_SERVERS,
+      { urls: 'stun:stun.relay.metered.ca:80' },
     ];
     const urls = parseTurnUrls();
     const username = process.env.TURN_USERNAME?.trim();

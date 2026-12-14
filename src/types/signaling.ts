@@ -35,6 +35,7 @@ export interface IceCandidatePayload {
 
 export interface RegisterPayload {
   type: 'register';
+  clientId?: string;
   name: string;
   deviceKind: DeviceKind;
   os: string;

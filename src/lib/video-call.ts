@@ -90,6 +90,7 @@ export interface CallParticipant {
   peerId: string;
   peerName: string;
   status: 'ringing' | 'connecting' | 'connected';
+  isLocallyMuted: boolean;
   stream: MediaStream | null;
   stats: CallLiveStats;
 }
@@ -115,7 +116,7 @@ export interface VideoCallSnapshot {
   facingMode: 'user' | 'environment';
   localStream: MediaStream | null;
   startedAt: number | null;
-  isTurnBitrateGuarded: boolean;
+  isTurnRelayed: boolean;
   notice: string | null;
 }
 
@@ -137,6 +138,8 @@ export interface VideoCallController {
     quality?: VideoQualityPreset,
   ) => Promise<void>;
   ringPeer: (peerId: string) => void;
+  removeParticipant: (peerId: string) => void;
+  toggleRemoteMute: (peerId: string) => void;
   acceptIncomingCall: (
     quality?: VideoQualityPreset,
     roomPeerIds?: string[],
@@ -196,8 +199,21 @@ const DEFAULT_RTC_CONFIG: RTCConfiguration = {
   ],
 };
 
-const TURN_SAFE_MAX_BITRATE_BPS = 900_000;
-const GROUP_PEER_MAX_BITRATE_BPS = 1_200_000;
+const GROUP_PEER_MAX_BITRATE_BPS = 1_500_000;
+const STALE_PENDING_TIMEOUT_MS = 30_000;
+
+function getOrientationAwareDimensions(preset: QualityPresetConfig): {
+  width: number;
+  height: number;
+} {
+  if (
+    typeof window !== 'undefined' &&
+    window.innerHeight > window.innerWidth
+  ) {
+    return { width: preset.height, height: preset.width };
+  }
+  return { width: preset.width, height: preset.height };
+}
 
 function createInitialStats(): CallLiveStats {
   return {
@@ -225,7 +241,7 @@ function createIdleSnapshot(notice: string | null = null): VideoCallSnapshot {
     facingMode: 'user',
     localStream: null,
     startedAt: null,
-    isTurnBitrateGuarded: false,
+    isTurnRelayed: false,
     notice,
   };
 }
@@ -275,6 +291,7 @@ export function createVideoCallController(
   let state: VideoCallSnapshot = createIdleSnapshot();
   const peerConnections = new Map<string, PeerConnectionEntry>();
   const participantsMap = new Map<string, CallParticipant>();
+  const pendingTimers = new Map<string, number>();
   let statsTimer: number | null = null;
   let rawAudioTrack: MediaStreamTrack | null = null;
   let voicePipeline: VoiceIsolationPipeline | null = null;
@@ -329,7 +346,31 @@ export function createVideoCallController(
     }
   }
 
+  function clearPendingTimer(peerId: string): void {
+    const timer = pendingTimers.get(peerId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      pendingTimers.delete(peerId);
+    }
+  }
+
+  function schedulePendingTimeout(peerId: string, label: string): void {
+    clearPendingTimer(peerId);
+    const timer = window.setTimeout(() => {
+      pendingTimers.delete(peerId);
+      const current = participantsMap.get(peerId);
+      if (current && current.status !== 'connected') {
+        const peerName = current.peerName;
+        closePeerEntry(peerId);
+        state.notice = `${peerName} ${label}`;
+        emit();
+      }
+    }, STALE_PENDING_TIMEOUT_MS);
+    pendingTimers.set(peerId, timer);
+  }
+
   function closePeerEntry(peerId: string): void {
+    clearPendingTimer(peerId);
     const entry = peerConnections.get(peerId);
     if (entry) {
       entry.pc.onicecandidate = null;
@@ -380,6 +421,7 @@ export function createVideoCallController(
     }
 
     const preset = VIDEO_QUALITY_PRESETS[quality];
+    const dims = getOrientationAwareDimensions(preset);
     const constraints: MediaStreamConstraints = {
       audio: {
         echoCancellation: true,
@@ -390,8 +432,8 @@ export function createVideoCallController(
         quality === 'audio'
           ? false
           : {
-              width: { ideal: preset.width },
-              height: { ideal: preset.height },
+              width: { ideal: dims.width },
+              height: { ideal: dims.height },
               frameRate: { ideal: preset.frameRate, max: preset.frameRate },
               facingMode,
             },
@@ -409,7 +451,6 @@ export function createVideoCallController(
   async function applyBitrateCapForPeer(
     entry: PeerConnectionEntry,
     quality: VideoQualityPreset,
-    isTurnGuarded: boolean,
   ): Promise<void> {
     const videoSender = entry.pc
       .getSenders()
@@ -422,9 +463,6 @@ export function createVideoCallController(
     // In 3–4 person mesh calls, keep per-peer upload sustainable on mobile
     if (peerConnections.size >= 2 && targetBitrate > GROUP_PEER_MAX_BITRATE_BPS) {
       targetBitrate = GROUP_PEER_MAX_BITRATE_BPS;
-    }
-    if (isTurnGuarded && targetBitrate > TURN_SAFE_MAX_BITRATE_BPS) {
-      targetBitrate = TURN_SAFE_MAX_BITRATE_BPS;
     }
 
     try {
@@ -450,7 +488,7 @@ export function createVideoCallController(
   async function applyBitrateCapToAll(): Promise<void> {
     await Promise.all(
       Array.from(peerConnections.values()).map((entry) =>
-        applyBitrateCapForPeer(entry, state.quality, state.isTurnBitrateGuarded),
+        applyBitrateCapForPeer(entry, state.quality),
       ),
     );
   }
@@ -458,7 +496,7 @@ export function createVideoCallController(
   async function collectAllStats(): Promise<void> {
     if (peerConnections.size === 0) return;
 
-    let anyTurnGuarded = false;
+    let anyTurnRelayed = false;
 
     for (const entry of peerConnections.values()) {
       const participant = participantsMap.get(entry.peerId);
@@ -534,8 +572,8 @@ export function createVideoCallController(
         entry.lastBytesSample = totalVideoBytes;
         entry.lastSampleAt = now;
 
-        if (route === 'turn' && state.quality === 'crisp') {
-          anyTurnGuarded = true;
+        if (route === 'turn') {
+          anyTurnRelayed = true;
         }
 
         participant.stats = {
@@ -550,11 +588,7 @@ export function createVideoCallController(
       }
     }
 
-    if (anyTurnGuarded !== state.isTurnBitrateGuarded) {
-      state.isTurnBitrateGuarded = anyTurnGuarded;
-      void applyBitrateCapToAll();
-    }
-
+    state.isTurnRelayed = anyTurnRelayed;
     emit();
   }
 
@@ -572,6 +606,7 @@ export function createVideoCallController(
       peerId,
       peerName: callbacks.getPeerName(peerId),
       status,
+      isLocallyMuted: false,
       stream: null,
       stats: createInitialStats(),
     };
@@ -614,6 +649,7 @@ export function createVideoCallController(
     pc.ontrack = (event) => {
       const target = participantsMap.get(peerId);
       if (!target) return;
+      clearPendingTimer(peerId);
       const [stream] = event.streams;
       if (stream) {
         target.stream = stream;
@@ -648,6 +684,7 @@ export function createVideoCallController(
       if (!target) return;
 
       if (pc.connectionState === 'connected') {
+        clearPendingTimer(peerId);
         target.status = 'connected';
         state.startedAt = state.startedAt ?? Date.now();
         ensureStatsPolling();
@@ -656,6 +693,7 @@ export function createVideoCallController(
         if (typeof pc.restartIce === 'function') {
           pc.restartIce();
         }
+        schedulePendingTimeout(peerId, 'connection timed out.');
       } else if (pc.connectionState === 'failed') {
         const peerName = target.peerName;
         closePeerEntry(peerId);
@@ -683,11 +721,7 @@ export function createVideoCallController(
       offerToReceiveVideo: true,
     });
     await entry.pc.setLocalDescription(offer);
-    await applyBitrateCapForPeer(
-      entry,
-      state.quality,
-      state.isTurnBitrateGuarded,
-    );
+    await applyBitrateCapForPeer(entry, state.quality);
 
     callbacks.sendSignal({
       type: 'signal',
@@ -720,6 +754,7 @@ export function createVideoCallController(
       const targets = ringPeerIds.slice(0, MAX_REMOTE_PEERS);
       for (const peerId of targets) {
         ensureParticipantRecord(peerId, 'ringing');
+        schedulePendingTimeout(peerId, 'did not answer.');
         callbacks.sendCallControl({
           type: 'call-control',
           targetId: peerId,
@@ -783,12 +818,33 @@ export function createVideoCallController(
     }
 
     ensureParticipantRecord(peerId, 'ringing');
+    schedulePendingTimeout(peerId, 'did not answer.');
     callbacks.sendCallControl({
       type: 'call-control',
       targetId: peerId,
       action: 'call-ring',
       mode: state.mode,
     });
+    emit();
+  }
+
+  function removeParticipant(peerId: string): void {
+    if (!participantsMap.has(peerId)) return;
+    const peerName = participantsMap.get(peerId)?.peerName ?? 'Peer';
+    callbacks.sendCallControl({
+      type: 'call-control',
+      targetId: peerId,
+      action: 'call-end',
+    });
+    closePeerEntry(peerId);
+    state.notice = `Removed ${peerName} from the call.`;
+    emit();
+  }
+
+  function toggleRemoteMute(peerId: string): void {
+    const participant = participantsMap.get(peerId);
+    if (!participant) return;
+    participant.isLocallyMuted = !participant.isLocallyMuted;
     emit();
   }
 
@@ -982,10 +1038,11 @@ export function createVideoCallController(
 
     try {
       const preset = VIDEO_QUALITY_PRESETS.balanced;
+      const dims = getOrientationAwareDimensions(preset);
       const camStream = await navigator.mediaDevices.getUserMedia({
         video: {
-          width: { ideal: preset.width },
-          height: { ideal: preset.height },
+          width: { ideal: dims.width },
+          height: { ideal: dims.height },
           frameRate: { ideal: preset.frameRate },
           facingMode: state.facingMode,
         },
@@ -1015,12 +1072,13 @@ export function createVideoCallController(
       VIDEO_QUALITY_PRESETS[
         state.quality === 'audio' ? 'balanced' : state.quality
       ];
+    const dims = getOrientationAwareDimensions(preset);
 
     try {
       const nextStream = await navigator.mediaDevices.getUserMedia({
         video: {
-          width: { ideal: preset.width },
-          height: { ideal: preset.height },
+          width: { ideal: dims.width },
+          height: { ideal: dims.height },
           frameRate: { ideal: preset.frameRate },
           facingMode: { exact: nextFacing },
         },
@@ -1054,20 +1112,20 @@ export function createVideoCallController(
         }
       }
       state.isCameraOff = true;
-      state.isTurnBitrateGuarded = false;
       emit();
       return;
     }
 
     const preset = VIDEO_QUALITY_PRESETS[presetId];
+    const dims = getOrientationAwareDimensions(preset);
     const videoTrack = state.localStream?.getVideoTracks()[0];
     if (videoTrack) {
       videoTrack.enabled = true;
       state.isCameraOff = false;
       try {
         await videoTrack.applyConstraints({
-          width: { ideal: preset.width },
-          height: { ideal: preset.height },
+          width: { ideal: dims.width },
+          height: { ideal: dims.height },
           frameRate: { ideal: preset.frameRate, max: preset.frameRate },
         });
       } catch {
@@ -1077,10 +1135,6 @@ export function createVideoCallController(
       await toggleCamera();
     }
 
-    const hasTurnPeer = Array.from(participantsMap.values()).some(
-      (p) => p.stats.route === 'turn',
-    );
-    state.isTurnBitrateGuarded = hasTurnPeer && presetId === 'crisp';
     await applyBitrateCapToAll();
     emit();
   }
@@ -1286,11 +1340,7 @@ export function createVideoCallController(
       await flushPendingIce(entry);
       const answer = await entry.pc.createAnswer();
       await entry.pc.setLocalDescription(answer);
-      await applyBitrateCapForPeer(
-        entry,
-        state.quality,
-        state.isTurnBitrateGuarded,
-      );
+      await applyBitrateCapForPeer(entry, state.quality);
 
       callbacks.sendSignal({
         type: 'signal',
@@ -1349,6 +1399,8 @@ export function createVideoCallController(
     openStudio,
     joinRoomCall,
     ringPeer,
+    removeParticipant,
+    toggleRemoteMute,
     acceptIncomingCall,
     declineIncomingCall,
     endCall,
