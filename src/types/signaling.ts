@@ -4,6 +4,18 @@ export type RoomScope = 'lan' | 'key';
 
 export type SignalKind = 'offer' | 'answer' | 'ice';
 
+export type SignalChannel = 'data' | 'call';
+
+export type CallControlAction =
+  | 'call-ring'
+  | 'call-accept'
+  | 'call-decline'
+  | 'call-end';
+
+export type CallMediaMode = 'video' | 'audio';
+
+export type CallDeclineReason = 'declined' | 'busy';
+
 export interface PeerDevice {
   id: string;
   name: string;
@@ -50,8 +62,17 @@ export interface ClientSignalPayload {
   type: 'signal';
   targetId: string;
   signalKind: SignalKind;
+  channel?: SignalChannel;
   sdp?: string;
   candidate?: IceCandidatePayload;
+}
+
+export interface ClientCallControlPayload {
+  type: 'call-control';
+  targetId: string;
+  action: CallControlAction;
+  mode?: CallMediaMode;
+  reason?: CallDeclineReason;
 }
 
 export type ClientMessage =
@@ -60,7 +81,8 @@ export type ClientMessage =
   | CreateKeyPayload
   | JoinKeyPayload
   | LeaveKeyPayload
-  | ClientSignalPayload;
+  | ClientSignalPayload
+  | ClientCallControlPayload;
 
 export interface IceServerConfig {
   urls: string;
@@ -111,8 +133,17 @@ export interface ServerSignalMessage {
   type: 'signal';
   fromId: string;
   signalKind: SignalKind;
+  channel?: SignalChannel;
   sdp?: string;
   candidate?: IceCandidatePayload;
+}
+
+export interface ServerCallControlMessage {
+  type: 'call-control';
+  fromId: string;
+  action: CallControlAction;
+  mode?: CallMediaMode;
+  reason?: CallDeclineReason;
 }
 
 export type ServerMessage =
@@ -123,4 +154,5 @@ export type ServerMessage =
   | KeyErrorMessage
   | PeerJoinedMessage
   | PeerLeftMessage
-  | ServerSignalMessage;
+  | ServerSignalMessage
+  | ServerCallControlMessage;

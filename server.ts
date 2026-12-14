@@ -392,8 +392,22 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         type: 'signal',
         fromId: client.id,
         signalKind: msg.signalKind,
+        channel: msg.channel,
         sdp: msg.sdp,
         candidate: msg.candidate,
+      });
+      break;
+    }
+
+    case 'call-control': {
+      const target = clients.get(msg.targetId);
+      if (!target || !canSignalPeer(client, target)) return;
+      sendJson(target.socket, {
+        type: 'call-control',
+        fromId: client.id,
+        action: msg.action,
+        mode: msg.mode,
+        reason: msg.reason,
       });
       break;
     }
