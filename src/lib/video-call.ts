@@ -1,3 +1,8 @@
+import {
+  createVoiceIsolationPipeline,
+  isVoiceIsolationSupported,
+  type VoiceIsolationPipeline,
+} from '@/lib/voice-isolation';
 import type { ConnectionRoute } from '@/lib/webrtc';
 import type {
   CallMediaMode,
@@ -11,12 +16,10 @@ import type {
 
 export type VideoQualityPreset = 'audio' | 'saver' | 'balanced' | 'crisp';
 
-export type CallPhase =
-  | 'idle'
-  | 'ringing-outgoing'
-  | 'ringing-incoming'
-  | 'connecting'
-  | 'connected';
+export type CallPhase = 'idle' | 'ringing-incoming' | 'active';
+
+export const MAX_CALL_PARTICIPANTS = 4;
+const MAX_REMOTE_PEERS = MAX_CALL_PARTICIPANTS - 1;
 
 export interface QualityPresetConfig {
   id: VideoQualityPreset;
@@ -83,20 +86,35 @@ export interface CallLiveStats {
   rttMs: number | null;
 }
 
+export interface CallParticipant {
+  peerId: string;
+  peerName: string;
+  status: 'ringing' | 'connecting' | 'connected';
+  stream: MediaStream | null;
+  stats: CallLiveStats;
+}
+
+export interface IncomingCallInvite {
+  peerId: string;
+  peerName: string;
+  mode: CallMediaMode;
+}
+
 export interface VideoCallSnapshot {
   phase: CallPhase;
-  peerId: string | null;
-  peerName: string;
+  incoming: IncomingCallInvite | null;
+  participants: CallParticipant[];
   mode: CallMediaMode;
   quality: VideoQualityPreset;
   isMuted: boolean;
   isCameraOff: boolean;
   isScreenSharing: boolean;
+  isVoiceIsolationOn: boolean;
+  isVoiceIsolationLoading: boolean;
+  isVoiceIsolationSupported: boolean;
   facingMode: 'user' | 'environment';
   localStream: MediaStream | null;
-  remoteStream: MediaStream | null;
   startedAt: number | null;
-  stats: CallLiveStats;
   isTurnBitrateGuarded: boolean;
   notice: string | null;
 }
@@ -110,23 +128,40 @@ export interface VideoCallCallbacks {
 
 export interface VideoCallController {
   updateIceServers: (servers: IceServerConfig[]) => void;
-  startCall: (
-    peerId: string,
+  openStudio: (
+    quality?: VideoQualityPreset,
+    ringPeerIds?: string[],
+  ) => Promise<void>;
+  joinRoomCall: (
+    roomPeerIds: string[],
     quality?: VideoQualityPreset,
   ) => Promise<void>;
-  acceptIncomingCall: (quality?: VideoQualityPreset) => Promise<void>;
+  ringPeer: (peerId: string) => void;
+  acceptIncomingCall: (
+    quality?: VideoQualityPreset,
+    roomPeerIds?: string[],
+  ) => Promise<void>;
   declineIncomingCall: () => void;
-  endCall: (notifyPeer?: boolean) => void;
+  endCall: (notifyPeers?: boolean) => void;
   toggleMute: () => void;
   toggleCamera: () => Promise<void>;
   switchCamera: () => Promise<void>;
   setQuality: (preset: VideoQualityPreset) => Promise<void>;
   toggleScreenShare: () => Promise<void>;
+  toggleVoiceIsolation: () => Promise<void>;
   handleCallControl: (msg: ServerCallControlMessage) => Promise<void>;
   handleSignal: (msg: ServerSignalMessage) => Promise<void>;
   handlePeerLeft: (peerId: string) => void;
   clearNotice: () => void;
   destroy: () => void;
+}
+
+interface PeerConnectionEntry {
+  peerId: string;
+  pc: RTCPeerConnection;
+  pendingIce: IceCandidatePayload[];
+  lastBytesSample: number;
+  lastSampleAt: number;
 }
 
 interface OutboundVideoStatReport {
@@ -162,6 +197,7 @@ const DEFAULT_RTC_CONFIG: RTCConfiguration = {
 };
 
 const TURN_SAFE_MAX_BITRATE_BPS = 900_000;
+const GROUP_PEER_MAX_BITRATE_BPS = 1_200_000;
 
 function createInitialStats(): CallLiveStats {
   return {
@@ -176,18 +212,19 @@ function createInitialStats(): CallLiveStats {
 function createIdleSnapshot(notice: string | null = null): VideoCallSnapshot {
   return {
     phase: 'idle',
-    peerId: null,
-    peerName: '',
+    incoming: null,
+    participants: [],
     mode: 'video',
     quality: 'balanced',
     isMuted: false,
     isCameraOff: false,
     isScreenSharing: false,
+    isVoiceIsolationOn: false,
+    isVoiceIsolationLoading: false,
+    isVoiceIsolationSupported: isVoiceIsolationSupported(),
     facingMode: 'user',
     localStream: null,
-    remoteStream: null,
     startedAt: null,
-    stats: createInitialStats(),
     isTurnBitrateGuarded: false,
     notice,
   };
@@ -236,19 +273,39 @@ export function createVideoCallController(
 ): VideoCallController {
   let rtcConfig: RTCConfiguration = DEFAULT_RTC_CONFIG;
   let state: VideoCallSnapshot = createIdleSnapshot();
-  let pc: RTCPeerConnection | null = null;
-  let pendingIce: IceCandidatePayload[] = [];
+  const peerConnections = new Map<string, PeerConnectionEntry>();
+  const participantsMap = new Map<string, CallParticipant>();
   let statsTimer: number | null = null;
-  let lastBytesSample = 0;
-  let lastSampleAt = 0;
+  let rawAudioTrack: MediaStreamTrack | null = null;
+  let voicePipeline: VoiceIsolationPipeline | null = null;
   let screenStream: MediaStream | null = null;
   let cameraTrackBeforeScreen: MediaStreamTrack | null = null;
 
+  function syncParticipantsArray(): void {
+    state.participants = Array.from(participantsMap.values()).map((item) => ({
+      ...item,
+      stats: { ...item.stats },
+    }));
+  }
+
   function emit(): void {
+    syncParticipantsArray();
     callbacks.onStateChange({
       ...state,
-      stats: { ...state.stats },
+      incoming: state.incoming ? { ...state.incoming } : null,
+      participants: state.participants,
     });
+  }
+
+  function getActiveOutboundAudioTrack(): MediaStreamTrack | null {
+    if (voicePipeline) {
+      return voicePipeline.processedTrack;
+    }
+    return rawAudioTrack ?? state.localStream?.getAudioTracks()[0] ?? null;
+  }
+
+  function getActiveOutboundVideoTrack(): MediaStreamTrack | null {
+    return state.localStream?.getVideoTracks()[0] ?? null;
   }
 
   function stopStatsPolling(): void {
@@ -256,8 +313,13 @@ export function createVideoCallController(
       window.clearInterval(statsTimer);
       statsTimer = null;
     }
-    lastBytesSample = 0;
-    lastSampleAt = 0;
+  }
+
+  function ensureStatsPolling(): void {
+    if (statsTimer !== null) return;
+    statsTimer = window.setInterval(() => {
+      void collectAllStats();
+    }, 2000);
   }
 
   function stopStreamTracks(stream: MediaStream | null): void {
@@ -267,8 +329,28 @@ export function createVideoCallController(
     }
   }
 
+  function closePeerEntry(peerId: string): void {
+    const entry = peerConnections.get(peerId);
+    if (entry) {
+      entry.pc.onicecandidate = null;
+      entry.pc.ontrack = null;
+      entry.pc.onconnectionstatechange = null;
+      entry.pc.close();
+      peerConnections.delete(peerId);
+    }
+    participantsMap.delete(peerId);
+  }
+
   function cleanupCall(notice: string | null = null): void {
     stopStatsPolling();
+    if (voicePipeline) {
+      voicePipeline.destroy();
+      voicePipeline = null;
+    }
+    if (rawAudioTrack) {
+      rawAudioTrack.stop();
+      rawAudioTrack = null;
+    }
     stopStreamTracks(screenStream);
     screenStream = null;
     if (cameraTrackBeforeScreen) {
@@ -276,15 +358,11 @@ export function createVideoCallController(
       cameraTrackBeforeScreen = null;
     }
     stopStreamTracks(state.localStream);
-    if (pc) {
-      pc.onicecandidate = null;
-      pc.ontrack = null;
-      pc.onconnectionstatechange = null;
-      pc.oniceconnectionstatechange = null;
-      pc.close();
-      pc = null;
+
+    for (const peerId of Array.from(peerConnections.keys())) {
+      closePeerEntry(peerId);
     }
-    pendingIce = [];
+    participantsMap.clear();
     state = createIdleSnapshot(notice);
     emit();
   }
@@ -320,29 +398,34 @@ export function createVideoCallController(
     };
 
     try {
-      return await navigator.mediaDevices.getUserMedia(constraints);
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      rawAudioTrack = stream.getAudioTracks()[0] ?? null;
+      return stream;
     } catch (err) {
-      throw new Error(
-        formatMediaError(err instanceof Error ? err : null),
-      );
+      throw new Error(formatMediaError(err instanceof Error ? err : null));
     }
   }
 
-  async function applyBitrateCap(
+  async function applyBitrateCapForPeer(
+    entry: PeerConnectionEntry,
     quality: VideoQualityPreset,
-    forceTurnGuard: boolean,
+    isTurnGuarded: boolean,
   ): Promise<void> {
-    if (!pc) return;
-    const videoSender = pc
+    const videoSender = entry.pc
       .getSenders()
       .find((sender) => sender.track?.kind === 'video');
     if (!videoSender) return;
 
     const preset = VIDEO_QUALITY_PRESETS[quality];
-    const targetBitrate =
-      forceTurnGuard && preset.maxBitrateBps > TURN_SAFE_MAX_BITRATE_BPS
-        ? TURN_SAFE_MAX_BITRATE_BPS
-        : preset.maxBitrateBps;
+    let targetBitrate = preset.maxBitrateBps;
+
+    // In 3–4 person mesh calls, keep per-peer upload sustainable on mobile
+    if (peerConnections.size >= 2 && targetBitrate > GROUP_PEER_MAX_BITRATE_BPS) {
+      targetBitrate = GROUP_PEER_MAX_BITRATE_BPS;
+    }
+    if (isTurnGuarded && targetBitrate > TURN_SAFE_MAX_BITRATE_BPS) {
+      targetBitrate = TURN_SAFE_MAX_BITRATE_BPS;
+    }
 
     try {
       const params = videoSender.getParameters();
@@ -364,137 +447,187 @@ export function createVideoCallController(
     }
   }
 
-  function startStatsPolling(): void {
-    stopStatsPolling();
-    statsTimer = window.setInterval(() => {
-      void collectStats();
-    }, 2000);
+  async function applyBitrateCapToAll(): Promise<void> {
+    await Promise.all(
+      Array.from(peerConnections.values()).map((entry) =>
+        applyBitrateCapForPeer(entry, state.quality, state.isTurnBitrateGuarded),
+      ),
+    );
   }
 
-  async function collectStats(): Promise<void> {
-    if (!pc) return;
-    try {
-      const report = await pc.getStats();
-      let remoteCandidateId = '';
-      let localCandidateId = '';
-      let rttMs: number | null = null;
-      let totalVideoBytes = 0;
-      let resolution = '';
-      let fps = 0;
+  async function collectAllStats(): Promise<void> {
+    if (peerConnections.size === 0) return;
 
-      report.forEach((entry) => {
-        if (entry.type === 'candidate-pair') {
-          const pair = entry as RTCIceCandidatePairStats;
-          if (pair.state === 'succeeded' && pair.nominated) {
-            remoteCandidateId = pair.remoteCandidateId ?? '';
-            localCandidateId = pair.localCandidateId ?? '';
-            if (typeof pair.currentRoundTripTime === 'number') {
-              rttMs = Math.round(pair.currentRoundTripTime * 1000);
+    let anyTurnGuarded = false;
+
+    for (const entry of peerConnections.values()) {
+      const participant = participantsMap.get(entry.peerId);
+      if (!participant) continue;
+
+      try {
+        const report = await entry.pc.getStats();
+        let remoteCandidateId = '';
+        let localCandidateId = '';
+        let rttMs: number | null = null;
+        let totalVideoBytes = 0;
+        let resolution = '';
+        let fps = 0;
+
+        report.forEach((item) => {
+          if (item.type === 'candidate-pair') {
+            const pair = item as RTCIceCandidatePairStats;
+            if (pair.state === 'succeeded' && pair.nominated) {
+              remoteCandidateId = pair.remoteCandidateId ?? '';
+              localCandidateId = pair.localCandidateId ?? '';
+              if (typeof pair.currentRoundTripTime === 'number') {
+                rttMs = Math.round(pair.currentRoundTripTime * 1000);
+              }
             }
           }
-        }
 
-        if (entry.type === 'inbound-rtp') {
-          const inbound = entry as InboundVideoStatReport;
-          if (inbound.kind === 'video' || inbound.mediaType === 'video') {
-            totalVideoBytes += inbound.bytesReceived ?? 0;
-            if (inbound.frameWidth && inbound.frameHeight) {
-              resolution = `${inbound.frameWidth}×${inbound.frameHeight}`;
-            }
-            if (typeof inbound.framesPerSecond === 'number') {
-              fps = Math.round(inbound.framesPerSecond);
+          if (item.type === 'inbound-rtp') {
+            const inbound = item as InboundVideoStatReport;
+            if (inbound.kind === 'video' || inbound.mediaType === 'video') {
+              totalVideoBytes += inbound.bytesReceived ?? 0;
+              if (inbound.frameWidth && inbound.frameHeight) {
+                resolution = `${inbound.frameWidth}×${inbound.frameHeight}`;
+              }
+              if (typeof inbound.framesPerSecond === 'number') {
+                fps = Math.round(inbound.framesPerSecond);
+              }
             }
           }
-        }
 
-        if (entry.type === 'outbound-rtp' && !resolution) {
-          const outbound = entry as OutboundVideoStatReport;
-          if (outbound.kind === 'video' || outbound.mediaType === 'video') {
-            if (outbound.frameWidth && outbound.frameHeight) {
-              resolution = `${outbound.frameWidth}×${outbound.frameHeight}`;
-            }
-            if (typeof outbound.framesPerSecond === 'number' && fps === 0) {
-              fps = Math.round(outbound.framesPerSecond);
-            }
-            if (totalVideoBytes === 0) {
-              totalVideoBytes += outbound.bytesSent ?? 0;
+          if (item.type === 'outbound-rtp' && !resolution) {
+            const outbound = item as OutboundVideoStatReport;
+            if (outbound.kind === 'video' || outbound.mediaType === 'video') {
+              if (outbound.frameWidth && outbound.frameHeight) {
+                resolution = `${outbound.frameWidth}×${outbound.frameHeight}`;
+              }
+              if (typeof outbound.framesPerSecond === 'number' && fps === 0) {
+                fps = Math.round(outbound.framesPerSecond);
+              }
+              if (totalVideoBytes === 0) {
+                totalVideoBytes += outbound.bytesSent ?? 0;
+              }
             }
           }
+        });
+
+        const route = resolveRouteFromStats(
+          report,
+          localCandidateId,
+          remoteCandidateId,
+        );
+
+        const now = Date.now();
+        let bitrateKbps = participant.stats.bitrateKbps;
+        if (
+          entry.lastSampleAt > 0 &&
+          now > entry.lastSampleAt &&
+          totalVideoBytes >= entry.lastBytesSample
+        ) {
+          const deltaBytes = totalVideoBytes - entry.lastBytesSample;
+          const deltaSec = (now - entry.lastSampleAt) / 1000;
+          bitrateKbps = Math.round((deltaBytes * 8) / (deltaSec * 1000));
         }
-      });
+        entry.lastBytesSample = totalVideoBytes;
+        entry.lastSampleAt = now;
 
-      const route = resolveRouteFromStats(
-        report,
-        localCandidateId,
-        remoteCandidateId,
-      );
+        if (route === 'turn' && state.quality === 'crisp') {
+          anyTurnGuarded = true;
+        }
 
-      const now = Date.now();
-      let bitrateKbps = state.stats.bitrateKbps;
-      if (lastSampleAt > 0 && now > lastSampleAt && totalVideoBytes >= lastBytesSample) {
-        const deltaBytes = totalVideoBytes - lastBytesSample;
-        const deltaSec = (now - lastSampleAt) / 1000;
-        bitrateKbps = Math.round((deltaBytes * 8) / (deltaSec * 1000));
+        participant.stats = {
+          route,
+          resolution,
+          fps,
+          bitrateKbps,
+          rttMs,
+        };
+      } catch {
+        // Ignore transient stats errors while renegotiating.
       }
-      lastBytesSample = totalVideoBytes;
-      lastSampleAt = now;
-
-      const shouldGuardTurn = route === 'turn' && state.quality === 'crisp';
-      if (shouldGuardTurn && !state.isTurnBitrateGuarded) {
-        state.isTurnBitrateGuarded = true;
-        void applyBitrateCap(state.quality, true);
-      } else if (!shouldGuardTurn && state.isTurnBitrateGuarded) {
-        state.isTurnBitrateGuarded = false;
-        void applyBitrateCap(state.quality, false);
-      }
-
-      state.stats = {
-        route,
-        resolution,
-        fps,
-        bitrateKbps,
-        rttMs,
-      };
-      emit();
-    } catch {
-      // Ignore transient stats errors while renegotiating.
     }
+
+    if (anyTurnGuarded !== state.isTurnBitrateGuarded) {
+      state.isTurnBitrateGuarded = anyTurnGuarded;
+      void applyBitrateCapToAll();
+    }
+
+    emit();
   }
 
-  function createCallPeerConnection(peerId: string): RTCPeerConnection {
-    if (pc && pc.connectionState !== 'closed') {
-      return pc;
+  function ensureParticipantRecord(
+    peerId: string,
+    status: CallParticipant['status'],
+  ): CallParticipant {
+    const existing = participantsMap.get(peerId);
+    if (existing) {
+      existing.status = status;
+      existing.peerName = callbacks.getPeerName(peerId);
+      return existing;
+    }
+    const created: CallParticipant = {
+      peerId,
+      peerName: callbacks.getPeerName(peerId),
+      status,
+      stream: null,
+      stats: createInitialStats(),
+    };
+    participantsMap.set(peerId, created);
+    return created;
+  }
+
+  function createOrGetPeerEntry(peerId: string): PeerConnectionEntry {
+    const existing = peerConnections.get(peerId);
+    if (existing && existing.pc.connectionState !== 'closed') {
+      return existing;
     }
 
-    const nextPc = new RTCPeerConnection(rtcConfig);
-    pc = nextPc;
+    const pc = new RTCPeerConnection(rtcConfig);
+    const entry: PeerConnectionEntry = {
+      peerId,
+      pc,
+      pendingIce: [],
+      lastBytesSample: 0,
+      lastSampleAt: 0,
+    };
+    peerConnections.set(peerId, entry);
 
+    const participant = ensureParticipantRecord(peerId, 'connecting');
     const remoteMedia = new MediaStream();
-    state.remoteStream = remoteMedia;
+    participant.stream = remoteMedia;
 
-    if (state.localStream) {
-      for (const track of state.localStream.getTracks()) {
-        nextPc.addTrack(track, state.localStream);
-      }
+    const outboundStream = new MediaStream();
+    const audioTrack = getActiveOutboundAudioTrack();
+    const videoTrack = getActiveOutboundVideoTrack();
+    if (audioTrack) {
+      outboundStream.addTrack(audioTrack);
+      pc.addTrack(audioTrack, outboundStream);
+    }
+    if (videoTrack) {
+      outboundStream.addTrack(videoTrack);
+      pc.addTrack(videoTrack, outboundStream);
     }
 
-    nextPc.ontrack = (event) => {
+    pc.ontrack = (event) => {
+      const target = participantsMap.get(peerId);
+      if (!target) return;
       const [stream] = event.streams;
       if (stream) {
-        state.remoteStream = stream;
+        target.stream = stream;
       } else {
         remoteMedia.addTrack(event.track);
-        state.remoteStream = remoteMedia;
+        target.stream = remoteMedia;
       }
-      if (state.phase !== 'connected') {
-        state.phase = 'connected';
-        state.startedAt = state.startedAt ?? Date.now();
-        startStatsPolling();
-      }
+      target.status = 'connected';
+      state.startedAt = state.startedAt ?? Date.now();
+      ensureStatsPolling();
       emit();
     };
 
-    nextPc.onicecandidate = (event) => {
+    pc.onicecandidate = (event) => {
       if (!event.candidate) return;
       callbacks.sendSignal({
         type: 'signal',
@@ -510,41 +643,51 @@ export function createVideoCallController(
       });
     };
 
-    nextPc.onconnectionstatechange = () => {
-      if (nextPc.connectionState === 'connected') {
-        state.phase = 'connected';
+    pc.onconnectionstatechange = () => {
+      const target = participantsMap.get(peerId);
+      if (!target) return;
+
+      if (pc.connectionState === 'connected') {
+        target.status = 'connected';
         state.startedAt = state.startedAt ?? Date.now();
-        startStatsPolling();
+        ensureStatsPolling();
         emit();
-      } else if (nextPc.connectionState === 'disconnected') {
-        if (typeof nextPc.restartIce === 'function') {
-          nextPc.restartIce();
+      } else if (pc.connectionState === 'disconnected') {
+        if (typeof pc.restartIce === 'function') {
+          pc.restartIce();
         }
-      } else if (nextPc.connectionState === 'failed') {
-        cleanupCall('Call connection dropped. Check your network and try again.');
+      } else if (pc.connectionState === 'failed') {
+        const peerName = target.peerName;
+        closePeerEntry(peerId);
+        state.notice = `${peerName} lost connection.`;
+        emit();
       }
     };
 
-    return nextPc;
+    return entry;
   }
 
-  async function flushPendingIce(targetPc: RTCPeerConnection): Promise<void> {
-    if (pendingIce.length === 0) return;
-    const queued = [...pendingIce];
-    pendingIce = [];
+  async function flushPendingIce(entry: PeerConnectionEntry): Promise<void> {
+    if (entry.pendingIce.length === 0) return;
+    const queued = [...entry.pendingIce];
+    entry.pendingIce = [];
     for (const candidate of queued) {
-      await targetPc.addIceCandidate(candidate).catch(() => undefined);
+      await entry.pc.addIceCandidate(candidate).catch(() => undefined);
     }
   }
 
   async function sendOfferToPeer(peerId: string): Promise<void> {
-    const conn = createCallPeerConnection(peerId);
-    const offer = await conn.createOffer({
+    const entry = createOrGetPeerEntry(peerId);
+    const offer = await entry.pc.createOffer({
       offerToReceiveAudio: true,
       offerToReceiveVideo: true,
     });
-    await conn.setLocalDescription(offer);
-    await applyBitrateCap(state.quality, state.isTurnBitrateGuarded);
+    await entry.pc.setLocalDescription(offer);
+    await applyBitrateCapForPeer(
+      entry,
+      state.quality,
+      state.isTurnBitrateGuarded,
+    );
 
     callbacks.sendSignal({
       type: 'signal',
@@ -555,11 +698,11 @@ export function createVideoCallController(
     });
   }
 
-  async function startCall(
-    peerId: string,
+  async function openStudio(
     quality: VideoQualityPreset = 'balanced',
+    ringPeerIds: string[] = [],
   ): Promise<void> {
-    if (state.phase !== 'idle') return;
+    if (state.phase === 'active') return;
 
     try {
       const localStream = await acquireLocalMedia(quality, 'user');
@@ -567,22 +710,25 @@ export function createVideoCallController(
 
       state = {
         ...createIdleSnapshot(),
-        phase: 'ringing-outgoing',
-        peerId,
-        peerName: callbacks.getPeerName(peerId),
+        phase: 'active',
         mode,
         quality,
         isCameraOff: mode === 'audio',
         localStream,
       };
-      emit();
 
-      callbacks.sendCallControl({
-        type: 'call-control',
-        targetId: peerId,
-        action: 'call-ring',
-        mode,
-      });
+      const targets = ringPeerIds.slice(0, MAX_REMOTE_PEERS);
+      for (const peerId of targets) {
+        ensureParticipantRecord(peerId, 'ringing');
+        callbacks.sendCallControl({
+          type: 'call-control',
+          targetId: peerId,
+          action: 'call-ring',
+          mode,
+        });
+      }
+
+      emit();
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Unable to start call.';
@@ -590,35 +736,110 @@ export function createVideoCallController(
     }
   }
 
+  async function joinRoomCall(
+    roomPeerIds: string[],
+    quality: VideoQualityPreset = 'balanced',
+  ): Promise<void> {
+    if (state.phase === 'active') return;
+
+    try {
+      const localStream = await acquireLocalMedia(quality, 'user');
+      const mode: CallMediaMode = quality === 'audio' ? 'audio' : 'video';
+
+      state = {
+        ...createIdleSnapshot(),
+        phase: 'active',
+        mode,
+        quality,
+        isCameraOff: mode === 'audio',
+        localStream,
+      };
+
+      const targets = roomPeerIds.slice(0, MAX_REMOTE_PEERS);
+      for (const peerId of targets) {
+        callbacks.sendCallControl({
+          type: 'call-control',
+          targetId: peerId,
+          action: 'call-join',
+          mode,
+        });
+      }
+
+      emit();
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to join call.';
+      cleanupCall(message);
+    }
+  }
+
+  function ringPeer(peerId: string): void {
+    if (state.phase !== 'active') return;
+    if (participantsMap.has(peerId)) return;
+    if (participantsMap.size >= MAX_REMOTE_PEERS) {
+      state.notice = `Group calls support up to ${MAX_CALL_PARTICIPANTS} participants.`;
+      emit();
+      return;
+    }
+
+    ensureParticipantRecord(peerId, 'ringing');
+    callbacks.sendCallControl({
+      type: 'call-control',
+      targetId: peerId,
+      action: 'call-ring',
+      mode: state.mode,
+    });
+    emit();
+  }
+
   async function acceptIncomingCall(
     quality?: VideoQualityPreset,
+    roomPeerIds: string[] = [],
   ): Promise<void> {
-    if (state.phase !== 'ringing-incoming' || !state.peerId) return;
-    const peerId = state.peerId;
+    if (state.phase !== 'ringing-incoming' || !state.incoming) return;
+    const inviter = state.incoming;
     const chosenQuality: VideoQualityPreset =
-      quality ?? (state.mode === 'audio' ? 'audio' : 'balanced');
+      quality ?? (inviter.mode === 'audio' ? 'audio' : 'balanced');
 
     try {
       const localStream = await acquireLocalMedia(chosenQuality, 'user');
-      state.quality = chosenQuality;
-      state.mode = chosenQuality === 'audio' ? 'audio' : 'video';
-      state.isCameraOff = chosenQuality === 'audio';
-      state.localStream = localStream;
-      state.phase = 'connecting';
+      const mode: CallMediaMode = chosenQuality === 'audio' ? 'audio' : 'video';
+
+      state = {
+        ...createIdleSnapshot(),
+        phase: 'active',
+        mode,
+        quality: chosenQuality,
+        isCameraOff: chosenQuality === 'audio',
+        localStream,
+      };
+      ensureParticipantRecord(inviter.peerId, 'connecting');
       emit();
 
       callbacks.sendCallControl({
         type: 'call-control',
-        targetId: peerId,
+        targetId: inviter.peerId,
         action: 'call-accept',
-        mode: state.mode,
+        mode,
       });
+
+      // Also mesh with any other active peers already in the same call room
+      for (const otherId of roomPeerIds) {
+        if (otherId === inviter.peerId) continue;
+        if (participantsMap.size >= MAX_REMOTE_PEERS) break;
+        callbacks.sendCallControl({
+          type: 'call-control',
+          targetId: otherId,
+          action: 'call-join',
+          mode,
+        });
+      }
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Unable to accept call.';
       callbacks.sendCallControl({
         type: 'call-control',
-        targetId: peerId,
+        targetId: inviter.peerId,
         action: 'call-decline',
         reason: 'declined',
       });
@@ -627,24 +848,25 @@ export function createVideoCallController(
   }
 
   function declineIncomingCall(): void {
-    if (state.phase !== 'ringing-incoming' || !state.peerId) return;
+    if (state.phase !== 'ringing-incoming' || !state.incoming) return;
     callbacks.sendCallControl({
       type: 'call-control',
-      targetId: state.peerId,
+      targetId: state.incoming.peerId,
       action: 'call-decline',
       reason: 'declined',
     });
     cleanupCall();
   }
 
-  function endCall(notifyPeer = true): void {
-    const peerId = state.peerId;
-    if (notifyPeer && peerId && state.phase !== 'idle') {
-      callbacks.sendCallControl({
-        type: 'call-control',
-        targetId: peerId,
-        action: 'call-end',
-      });
+  function endCall(notifyPeers = true): void {
+    if (notifyPeers && state.phase === 'active') {
+      for (const peerId of participantsMap.keys()) {
+        callbacks.sendCallControl({
+          type: 'call-control',
+          targetId: peerId,
+          action: 'call-end',
+        });
+      }
     }
     cleanupCall();
   }
@@ -652,11 +874,96 @@ export function createVideoCallController(
   function toggleMute(): void {
     if (!state.localStream) return;
     const nextMuted = !state.isMuted;
+    if (rawAudioTrack) {
+      rawAudioTrack.enabled = !nextMuted;
+    }
+    if (voicePipeline) {
+      voicePipeline.processedTrack.enabled = !nextMuted;
+    }
     for (const track of state.localStream.getAudioTracks()) {
       track.enabled = !nextMuted;
     }
     state.isMuted = nextMuted;
     emit();
+  }
+
+  async function replaceAudioTrackAcrossPeers(
+    nextTrack: MediaStreamTrack,
+  ): Promise<void> {
+    await Promise.all(
+      Array.from(peerConnections.values()).map(async (entry) => {
+        const audioSender = entry.pc
+          .getSenders()
+          .find((sender) => sender.track?.kind === 'audio');
+        if (audioSender) {
+          await audioSender.replaceTrack(nextTrack);
+        }
+      }),
+    );
+  }
+
+  async function replaceVideoTrackAcrossPeers(
+    nextTrack: MediaStreamTrack,
+    renegotiateIfMissing: boolean,
+  ): Promise<void> {
+    await Promise.all(
+      Array.from(peerConnections.values()).map(async (entry) => {
+        const videoSender = entry.pc
+          .getSenders()
+          .find((sender) => sender.track?.kind === 'video');
+        if (videoSender) {
+          await videoSender.replaceTrack(nextTrack);
+        } else if (renegotiateIfMissing && state.localStream) {
+          entry.pc.addTrack(nextTrack, state.localStream);
+          await sendOfferToPeer(entry.peerId);
+        }
+      }),
+    );
+  }
+
+  async function toggleVoiceIsolation(): Promise<void> {
+    if (state.phase !== 'active' || state.isVoiceIsolationLoading) return;
+
+    if (state.isVoiceIsolationOn) {
+      if (rawAudioTrack) {
+        rawAudioTrack.enabled = !state.isMuted;
+        await replaceAudioTrackAcrossPeers(rawAudioTrack);
+      }
+      if (voicePipeline) {
+        voicePipeline.destroy();
+        voicePipeline = null;
+      }
+      state.isVoiceIsolationOn = false;
+      emit();
+      return;
+    }
+
+    if (!rawAudioTrack) {
+      state.notice = 'No microphone track available for voice isolation.';
+      emit();
+      return;
+    }
+
+    state.isVoiceIsolationLoading = true;
+    emit();
+
+    try {
+      const pipeline = await createVoiceIsolationPipeline(rawAudioTrack);
+      pipeline.processedTrack.enabled = !state.isMuted;
+      voicePipeline = pipeline;
+      await replaceAudioTrackAcrossPeers(pipeline.processedTrack);
+      state.isVoiceIsolationOn = true;
+      state.isVoiceIsolationLoading = false;
+      emit();
+    } catch (err) {
+      state.isVoiceIsolationLoading = false;
+      state.isVoiceIsolationOn = false;
+      state.notice =
+        err instanceof Error
+          ? err.message
+          : 'Could not enable AI Voice Isolation on this device.';
+      emit();
+    }
   }
 
   async function toggleCamera(): Promise<void> {
@@ -673,7 +980,6 @@ export function createVideoCallController(
       return;
     }
 
-    // Started in audio-only mode — upgrade to video live!
     try {
       const preset = VIDEO_QUALITY_PRESETS.balanced;
       const camStream = await navigator.mediaDevices.getUserMedia({
@@ -692,18 +998,8 @@ export function createVideoCallController(
       state.mode = 'video';
       state.quality = 'balanced';
 
-      if (pc && state.peerId) {
-        const sender = pc
-          .getSenders()
-          .find((item) => item.track?.kind === 'video');
-        if (sender) {
-          await sender.replaceTrack(newTrack);
-        } else {
-          pc.addTrack(newTrack, state.localStream);
-          await sendOfferToPeer(state.peerId);
-        }
-        await applyBitrateCap(state.quality, state.isTurnBitrateGuarded);
-      }
+      await replaceVideoTrackAcrossPeers(newTrack, true);
+      await applyBitrateCapToAll();
       emit();
     } catch (err) {
       state.notice = formatMediaError(err instanceof Error ? err : null);
@@ -715,9 +1011,10 @@ export function createVideoCallController(
     if (!state.localStream || state.isScreenSharing) return;
     const nextFacing: 'user' | 'environment' =
       state.facingMode === 'user' ? 'environment' : 'user';
-    const preset = VIDEO_QUALITY_PRESETS[
-      state.quality === 'audio' ? 'balanced' : state.quality
-    ];
+    const preset =
+      VIDEO_QUALITY_PRESETS[
+        state.quality === 'audio' ? 'balanced' : state.quality
+      ];
 
     try {
       const nextStream = await navigator.mediaDevices.getUserMedia({
@@ -740,12 +1037,7 @@ export function createVideoCallController(
       state.facingMode = nextFacing;
       state.isCameraOff = false;
 
-      const videoSender = pc
-        ?.getSenders()
-        .find((sender) => sender.track?.kind === 'video');
-      if (videoSender) {
-        await videoSender.replaceTrack(newTrack);
-      }
+      await replaceVideoTrackAcrossPeers(newTrack, false);
       emit();
     } catch {
       // Device likely has only one camera.
@@ -785,9 +1077,11 @@ export function createVideoCallController(
       await toggleCamera();
     }
 
-    const shouldGuard = state.stats.route === 'turn' && presetId === 'crisp';
-    state.isTurnBitrateGuarded = shouldGuard;
-    await applyBitrateCap(presetId, shouldGuard);
+    const hasTurnPeer = Array.from(participantsMap.values()).some(
+      (p) => p.stats.route === 'turn',
+    );
+    state.isTurnBitrateGuarded = hasTurnPeer && presetId === 'crisp';
+    await applyBitrateCapToAll();
     emit();
   }
 
@@ -803,12 +1097,7 @@ export function createVideoCallController(
         state.localStream.removeTrack(currentVideo);
       }
       state.localStream.addTrack(cameraTrackBeforeScreen);
-      const videoSender = pc
-        ?.getSenders()
-        .find((sender) => sender.track?.kind === 'video');
-      if (videoSender) {
-        await videoSender.replaceTrack(cameraTrackBeforeScreen);
-      }
+      await replaceVideoTrackAcrossPeers(cameraTrackBeforeScreen, false);
       cameraTrackBeforeScreen = null;
     }
     emit();
@@ -851,15 +1140,7 @@ export function createVideoCallController(
         void stopScreenShare();
       };
 
-      const videoSender = pc
-        ?.getSenders()
-        .find((sender) => sender.track?.kind === 'video');
-      if (videoSender) {
-        await videoSender.replaceTrack(screenTrack);
-      } else if (pc && state.peerId) {
-        pc.addTrack(screenTrack, state.localStream);
-        await sendOfferToPeer(state.peerId);
-      }
+      await replaceVideoTrackAcrossPeers(screenTrack, true);
       emit();
     } catch {
       // User cancelled screen picker.
@@ -871,6 +1152,28 @@ export function createVideoCallController(
   ): Promise<void> {
     switch (msg.action) {
       case 'call-ring': {
+        if (state.phase === 'active') {
+          // Already in a call studio — connect directly if we have room!
+          if (participantsMap.size < MAX_REMOTE_PEERS) {
+            ensureParticipantRecord(msg.fromId, 'connecting');
+            emit();
+            callbacks.sendCallControl({
+              type: 'call-control',
+              targetId: msg.fromId,
+              action: 'call-accept',
+              mode: state.mode,
+            });
+          } else {
+            callbacks.sendCallControl({
+              type: 'call-control',
+              targetId: msg.fromId,
+              action: 'call-decline',
+              reason: 'full',
+            });
+          }
+          return;
+        }
+
         if (state.phase !== 'idle') {
           callbacks.sendCallControl({
             type: 'call-control',
@@ -880,11 +1183,15 @@ export function createVideoCallController(
           });
           return;
         }
+
         state = {
           ...createIdleSnapshot(),
           phase: 'ringing-incoming',
-          peerId: msg.fromId,
-          peerName: callbacks.getPeerName(msg.fromId),
+          incoming: {
+            peerId: msg.fromId,
+            peerName: callbacks.getPeerName(msg.fromId),
+            mode: msg.mode ?? 'video',
+          },
           mode: msg.mode ?? 'video',
           quality: msg.mode === 'audio' ? 'audio' : 'balanced',
         };
@@ -893,30 +1200,71 @@ export function createVideoCallController(
       }
 
       case 'call-accept': {
-        if (state.phase !== 'ringing-outgoing' || state.peerId !== msg.fromId) {
+        if (state.phase !== 'active') return;
+        if (
+          !participantsMap.has(msg.fromId) &&
+          participantsMap.size >= MAX_REMOTE_PEERS
+        ) {
+          callbacks.sendCallControl({
+            type: 'call-control',
+            targetId: msg.fromId,
+            action: 'call-decline',
+            reason: 'full',
+          });
           return;
         }
-        state.phase = 'connecting';
+        ensureParticipantRecord(msg.fromId, 'connecting');
+        emit();
+        await sendOfferToPeer(msg.fromId);
+        break;
+      }
+
+      case 'call-join': {
+        // Another peer clicked the invite link and joined the call room
+        if (state.phase !== 'active') return;
+        if (
+          !participantsMap.has(msg.fromId) &&
+          participantsMap.size >= MAX_REMOTE_PEERS
+        ) {
+          callbacks.sendCallControl({
+            type: 'call-control',
+            targetId: msg.fromId,
+            action: 'call-decline',
+            reason: 'full',
+          });
+          return;
+        }
+        ensureParticipantRecord(msg.fromId, 'connecting');
         emit();
         await sendOfferToPeer(msg.fromId);
         break;
       }
 
       case 'call-decline': {
-        if (state.peerId !== msg.fromId) return;
-        const peerName = state.peerName || 'Peer';
-        const notice =
-          msg.reason === 'busy'
-            ? `${peerName} is currently in another call.`
-            : `${peerName} declined the call.`;
-        cleanupCall(notice);
+        if (state.phase !== 'active') return;
+        if (!participantsMap.has(msg.fromId) && msg.reason !== 'full') return;
+        const peerName = callbacks.getPeerName(msg.fromId);
+        closePeerEntry(msg.fromId);
+        state.notice =
+          msg.reason === 'full'
+            ? `Call is full (max ${MAX_CALL_PARTICIPANTS} participants).`
+            : msg.reason === 'busy'
+              ? `${peerName} is currently in another call.`
+              : `${peerName} declined the call.`;
+        emit();
         break;
       }
 
       case 'call-end': {
-        if (state.peerId !== msg.fromId) return;
-        const peerName = state.peerName || 'Peer';
-        cleanupCall(`${peerName} ended the call.`);
+        if (state.phase === 'ringing-incoming' && state.incoming?.peerId === msg.fromId) {
+          cleanupCall(`${state.incoming.peerName} cancelled the call.`);
+          return;
+        }
+        if (!participantsMap.has(msg.fromId)) return;
+        const peerName = callbacks.getPeerName(msg.fromId);
+        closePeerEntry(msg.fromId);
+        state.notice = `${peerName} left the call.`;
+        emit();
         break;
       }
     }
@@ -924,15 +1272,25 @@ export function createVideoCallController(
 
   async function handleSignal(msg: ServerSignalMessage): Promise<void> {
     if (msg.channel !== 'call') return;
-    if (state.peerId && state.peerId !== msg.fromId) return;
+    if (state.phase !== 'active') return;
 
     if (msg.signalKind === 'offer' && msg.sdp) {
-      const conn = createCallPeerConnection(msg.fromId);
-      await conn.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
-      await flushPendingIce(conn);
-      const answer = await conn.createAnswer();
-      await conn.setLocalDescription(answer);
-      await applyBitrateCap(state.quality, state.isTurnBitrateGuarded);
+      if (
+        !participantsMap.has(msg.fromId) &&
+        participantsMap.size >= MAX_REMOTE_PEERS
+      ) {
+        return;
+      }
+      const entry = createOrGetPeerEntry(msg.fromId);
+      await entry.pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
+      await flushPendingIce(entry);
+      const answer = await entry.pc.createAnswer();
+      await entry.pc.setLocalDescription(answer);
+      await applyBitrateCapForPeer(
+        entry,
+        state.quality,
+        state.isTurnBitrateGuarded,
+      );
 
       callbacks.sendSignal({
         type: 'signal',
@@ -945,25 +1303,35 @@ export function createVideoCallController(
     }
 
     if (msg.signalKind === 'answer' && msg.sdp) {
-      if (!pc) return;
-      await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
-      await flushPendingIce(pc);
+      const entry = peerConnections.get(msg.fromId);
+      if (!entry) return;
+      await entry.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+      await flushPendingIce(entry);
       return;
     }
 
     if (msg.signalKind === 'ice' && msg.candidate) {
-      if (!pc || !pc.remoteDescription) {
-        pendingIce.push(msg.candidate);
+      const entry = peerConnections.get(msg.fromId);
+      if (!entry || !entry.pc.remoteDescription) {
+        if (entry) {
+          entry.pendingIce.push(msg.candidate);
+        }
         return;
       }
-      await pc.addIceCandidate(msg.candidate).catch(() => undefined);
+      await entry.pc.addIceCandidate(msg.candidate).catch(() => undefined);
     }
   }
 
   function handlePeerLeft(peerId: string): void {
-    if (state.peerId === peerId && state.phase !== 'idle') {
-      const peerName = state.peerName || 'Peer';
-      cleanupCall(`${peerName} disconnected.`);
+    if (state.phase === 'ringing-incoming' && state.incoming?.peerId === peerId) {
+      cleanupCall(`${state.incoming.peerName} disconnected.`);
+      return;
+    }
+    if (participantsMap.has(peerId)) {
+      const peerName = callbacks.getPeerName(peerId);
+      closePeerEntry(peerId);
+      state.notice = `${peerName} disconnected.`;
+      emit();
     }
   }
 
@@ -978,7 +1346,9 @@ export function createVideoCallController(
         })),
       };
     },
-    startCall,
+    openStudio,
+    joinRoomCall,
+    ringPeer,
     acceptIncomingCall,
     declineIncomingCall,
     endCall,
@@ -987,6 +1357,7 @@ export function createVideoCallController(
     switchCamera,
     setQuality,
     toggleScreenShare,
+    toggleVoiceIsolation,
     handleCallControl,
     handleSignal,
     handlePeerLeft,

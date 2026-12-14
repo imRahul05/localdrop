@@ -21,7 +21,6 @@ import { RadarStage } from '@/components/RadarStage';
 import { ReadyToSendPanel } from '@/components/ReadyToSendPanel';
 import { TransferList } from '@/components/TransferList';
 import { TransferMiniGame } from '@/components/TransferMiniGame';
-import { VideoCallDrawer } from '@/components/VideoCallDrawer';
 import { VideoCallModal } from '@/components/VideoCallModal';
 import {
   detectDeviceProfile,
@@ -38,7 +37,6 @@ import {
   createVideoCallController,
   type VideoCallController,
   type VideoCallSnapshot,
-  type VideoQualityPreset,
 } from '@/lib/video-call';
 import { PeerTransferManager, type FileTransferItem } from '@/lib/webrtc';
 import type {
@@ -88,9 +86,9 @@ export default function HomePage() {
   const [showKeyPanel, setShowKeyPanel] = useState(false);
   const [showMiniGame, setShowMiniGame] = useState(false);
   const [showTextPanel, setShowTextPanel] = useState(false);
-  const [showVideoCallPanel, setShowVideoCallPanel] = useState(false);
-  const [defaultCallQuality, setDefaultCallQuality] =
-    useState<VideoQualityPreset>('balanced');
+  const [pendingCallLinkKey, setPendingCallLinkKey] = useState<string | null>(
+    null,
+  );
   const [callState, setCallState] = useState<VideoCallSnapshot | null>(null);
   const [theme, setTheme] = useState<ThemeMode>('dark');
 
@@ -227,7 +225,7 @@ export default function HomePage() {
         const isCallInvite = urlParams.get('call') === '1';
         if (keyFromUrl) {
           if (isCallInvite) {
-            setShowVideoCallPanel(true);
+            setPendingCallLinkKey(keyFromUrl);
           } else {
             setShowKeyPanel(true);
           }
@@ -486,6 +484,18 @@ export default function HomePage() {
     }
   }
 
+  function handleOpenVideoCall(): void {
+    setShowPhoneQr(false);
+    setShowKeyPanel(false);
+    setShowTextPanel(false);
+    setShowMiniGame(false);
+    setPendingCallLinkKey(null);
+    if (!activeKeyRef.current) {
+      sendWsMessage({ type: 'create-key' });
+    }
+    void callControllerRef.current?.openStudio('balanced');
+  }
+
   function handleCreateKey(): void {
     setKeyError(null);
     sendWsMessage({ type: 'create-key' });
@@ -588,7 +598,6 @@ export default function HomePage() {
                 setShowKeyPanel(false);
                 setShowTextPanel(false);
                 setShowMiniGame(false);
-                setShowVideoCallPanel(false);
               }}
               aria-label="Pair phone"
               className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors sm:h-10 sm:px-4 sm:text-sm ${
@@ -604,21 +613,15 @@ export default function HomePage() {
 
           <button
             type="button"
-            onClick={() => {
-              setShowVideoCallPanel((prev) => !prev);
-              setShowPhoneQr(false);
-              setShowKeyPanel(false);
-              setShowTextPanel(false);
-              setShowMiniGame(false);
-            }}
-            aria-label="Video call"
+            onClick={handleOpenVideoCall}
+            aria-label="Start video call"
             className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors sm:h-10 sm:px-4 sm:text-sm ${
-              showVideoCallPanel || (callState && callState.phase !== 'idle')
+              callState && callState.phase !== 'idle'
                 ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-500'
                 : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
             }`}
           >
-            <Video className="h-3.5 w-3.5" />
+            <Video className="h-3.5 w-3.5 text-emerald-500" />
             <span className="hidden sm:inline">Call</span>
           </button>
 
@@ -629,7 +632,6 @@ export default function HomePage() {
               setShowPhoneQr(false);
               setShowKeyPanel(false);
               setShowMiniGame(false);
-              setShowVideoCallPanel(false);
             }}
             aria-label="Send text"
             className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors sm:h-10 sm:px-4 sm:text-sm ${
@@ -649,7 +651,6 @@ export default function HomePage() {
               setShowPhoneQr(false);
               setShowKeyPanel(false);
               setShowTextPanel(false);
-              setShowVideoCallPanel(false);
             }}
             aria-label="Play mini-game"
             className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors sm:h-10 sm:px-4 sm:text-sm ${
@@ -669,7 +670,6 @@ export default function HomePage() {
               setShowPhoneQr(false);
               setShowMiniGame(false);
               setShowTextPanel(false);
-              setShowVideoCallPanel(false);
             }}
             className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors sm:h-10 sm:px-4 sm:text-sm ${
               showKeyPanel || activeKey
@@ -683,23 +683,9 @@ export default function HomePage() {
         </nav>
       </header>
 
-      {/* Optional Top Drawers (Phone QR, Video Call, Text Share, Remote Key) */}
-      {showPhoneQr || showVideoCallPanel || showTextPanel || showKeyPanel ? (
+      {/* Optional Top Drawers (Phone QR, Text Share, Remote Key) */}
+      {showPhoneQr || showTextPanel || showKeyPanel ? (
         <div className="relative z-20 mx-auto w-full max-w-2xl px-4 pb-2 sm:px-8">
-          {showVideoCallPanel ? (
-            <VideoCallDrawer
-              peers={peers}
-              activeKey={activeKey}
-              defaultQuality={defaultCallQuality}
-              onChangeQuality={setDefaultCallQuality}
-              onStartCall={(peerId, quality) => {
-                setShowVideoCallPanel(false);
-                void callControllerRef.current?.startCall(peerId, quality);
-              }}
-              onCreateCallLink={handleCreateKey}
-              onClose={() => setShowVideoCallPanel(false)}
-            />
-          ) : null}
           {showPhoneQr && phoneQrUrl ? (
             <div className="animate-float-in flex flex-col items-center justify-between gap-4 rounded-[20px] border border-[var(--border-subtle)] bg-[var(--bg-surface-solid)] p-5 shadow-sm sm:flex-row">
               <div className="space-y-2 text-center sm:text-left">
@@ -890,25 +876,51 @@ export default function HomePage() {
         onDeclineAll={(ids) => managerRef.current?.declineManyIncoming(ids)}
       />
 
-      {/* Floating Incoming P2P Video / Audio Call Banner */}
-      {callState && callState.phase === 'ringing-incoming' ? (
+      {/* Floating Incoming Call OR 1-Tap Invite Link Join Prompt */}
+      {callState &&
+      callState.phase === 'ringing-incoming' &&
+      callState.incoming ? (
         <IncomingCallBanner
-          peerName={callState.peerName}
-          mode={callState.mode}
-          onAccept={(quality) =>
-            void callControllerRef.current?.acceptIncomingCall(quality)
-          }
+          title={callState.incoming.peerName}
+          subtitle={`Incoming P2P ${callState.incoming.mode === 'audio' ? 'audio' : 'video'} call`}
+          mode={callState.incoming.mode}
+          onAccept={(quality) => {
+            setPendingCallLinkKey(null);
+            void callControllerRef.current?.acceptIncomingCall(
+              quality,
+              peersRef.current.map((p) => p.id),
+            );
+          }}
           onDecline={() => callControllerRef.current?.declineIncomingCall()}
+        />
+      ) : pendingCallLinkKey && (!callState || callState.phase === 'idle') ? (
+        <IncomingCallBanner
+          title={`Join Video Call (${pendingCallLinkKey})`}
+          subtitle={
+            peers.length > 0
+              ? `${peers.length} ${peers.length === 1 ? 'person' : 'people'} ready in room · E2E encrypted`
+              : 'Connecting to call room · E2E encrypted'
+          }
+          mode="video"
+          isLinkJoin
+          onAccept={(quality) => {
+            setPendingCallLinkKey(null);
+            void callControllerRef.current?.joinRoomCall(
+              peersRef.current.map((p) => p.id),
+              quality,
+            );
+          }}
+          onDecline={() => setPendingCallLinkKey(null)}
         />
       ) : null}
 
-      {/* Fullscreen P2P Video Call Studio */}
-      {callState &&
-      (callState.phase === 'ringing-outgoing' ||
-        callState.phase === 'connecting' ||
-        callState.phase === 'connected') ? (
+      {/* Fullscreen P2P Video Call Studio (1-on-1 & 4-Way Group Grid) */}
+      {callState && callState.phase === 'active' ? (
         <VideoCallModal
           call={callState}
+          availablePeers={peers}
+          activeKey={activeKey}
+          onRingPeer={(peerId) => callControllerRef.current?.ringPeer(peerId)}
           onToggleMute={() => callControllerRef.current?.toggleMute()}
           onToggleCamera={() =>
             void callControllerRef.current?.toggleCamera()
@@ -921,6 +933,9 @@ export default function HomePage() {
           }
           onToggleScreenShare={() =>
             void callControllerRef.current?.toggleScreenShare()
+          }
+          onToggleVoiceIsolation={() =>
+            void callControllerRef.current?.toggleVoiceIsolation()
           }
           onEndCall={() => callControllerRef.current?.endCall(true)}
         />
