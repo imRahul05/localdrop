@@ -1,6 +1,12 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   ArrowDownToLine,
   Gamepad2,
@@ -28,6 +34,12 @@ import {
   saveDeviceName,
   type LocalDeviceProfile,
 } from '@/lib/device';
+import {
+  embedReconnectDelay,
+  installHostBridge,
+  isVelaEmbed,
+  type HostBridge,
+} from '@/lib/host-bridge';
 import { cleanupStaleOpfsFiles } from '@/lib/opfs';
 import {
   buildTrustedKey,
@@ -74,6 +86,11 @@ const SSR_SAFE_PROFILE: LocalDeviceProfile = {
   browser: '',
 };
 
+/** Embed mode never changes while the page is open, so there is nothing to subscribe to. */
+function subscribeNever(): () => void {
+  return () => undefined;
+}
+
 function parseServerMessage(raw: string): ServerMessage | null {
   try {
     const parsed = JSON.parse(raw) as ServerMessage;
@@ -116,6 +133,12 @@ export default function HomePage() {
   const [trustedKeys, setTrustedKeys] = useState<string[]>([]);
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [sendError, setSendError] = useState<string | null>(null);
+  /** Running inside Vela's hidden web view (`?embed=vela`): no visible UI, the host draws its own. */
+  const isEmbed = useSyncExternalStore(
+    subscribeNever,
+    isVelaEmbed,
+    () => false, // server render and hydration: the normal page
+  );
 
   const socketRef = useRef<WebSocket | null>(null);
   const peersRef = useRef<PeerDevice[]>([]);
@@ -124,6 +147,7 @@ export default function HomePage() {
   const profileRef = useRef<LocalDeviceProfile>(SSR_SAFE_PROFILE);
   const managerRef = useRef<PeerTransferManager | null>(null);
   const callControllerRef = useRef<VideoCallController | null>(null);
+  const bridgeRef = useRef<HostBridge | null>(null);
 
   const sendWsMessage = useCallback((msg: ClientMessage) => {
     const socket = socketRef.current;
@@ -133,6 +157,7 @@ export default function HomePage() {
   }, []);
 
   const upsertTransfer = useCallback((updated: FileTransferItem) => {
+    bridgeRef.current?.reportTransfer(updated);
     if (
       updated.itemKind === 'file' &&
       updated.direction === 'receive' &&
@@ -163,8 +188,10 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
+    const embedded = isVelaEmbed();
     const detected = detectDeviceProfile();
-    profileRef.current = detected;
+    // WKWebView's user agent does not say Safari, so name the host instead of "Browser".
+    profileRef.current = embedded ? { ...detected, browser: 'Vela' } : detected;
 
     const manager = new PeerTransferManager({
       sendSignal: (payload) => sendWsMessage(payload),
@@ -186,11 +213,48 @@ export default function HomePage() {
       },
       onStateChange: (snapshot) => {
         setCallState(snapshot);
+        // Calls are not part of Vela's notch yet: decline politely instead of ringing a hidden page.
+        if (
+          embedded &&
+          snapshot.phase === 'ringing-incoming' &&
+          snapshot.incoming
+        ) {
+          const peerName = snapshot.incoming.peerName;
+          window.setTimeout(() => {
+            callControllerRef.current?.declineIncomingCall();
+            bridgeRef.current?.emit({ type: 'call-declined', peerName });
+          }, 0);
+        }
       },
     });
     callControllerRef.current = callController;
 
-    if ('serviceWorker' in navigator) {
+    if (embedded) {
+      bridgeRef.current = installHostBridge({
+        getPeers: () => peersRef.current,
+        getManager: () => managerRef.current,
+        getActiveKey: () => activeKeyRef.current,
+        clearActiveKey: () => {
+          activeKeyRef.current = null;
+          setActiveKey(null);
+          setKeyError(null);
+        },
+        sendWs: (msg) => sendWsMessage(msg),
+        getDeviceName: () => profileRef.current.name,
+        rename: (name) => {
+          saveDeviceName(name);
+          const updated = { ...profileRef.current, name };
+          profileRef.current = updated;
+          setDeviceProfile(updated);
+          sendWsMessage({ type: 'rename', name, model: updated.model });
+        },
+      });
+    }
+    const emitPeers = (): void => {
+      bridgeRef.current?.emit({ type: 'peers', peers: peersRef.current });
+    };
+
+    if (!embedded && 'serviceWorker' in navigator) {
       void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
     }
 
@@ -204,6 +268,14 @@ export default function HomePage() {
 
     let reconnectTimer: number | null = null;
     let isUnmounted = false;
+    let reconnectAttempt = 0;
+    let waitingForOnline = false;
+    const handleOnline = (): void => {
+      if (!waitingForOnline || isUnmounted) return;
+      waitingForOnline = false;
+      window.removeEventListener('online', handleOnline);
+      connect();
+    };
 
     function connect(): void {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -212,7 +284,10 @@ export default function HomePage() {
       socketRef.current = ws;
 
       ws.onopen = () => {
+        reconnectAttempt = 0;
         setConnectionStatus('connected');
+        bridgeRef.current?.emit({ type: 'connection', status: 'connected' });
+        bridgeRef.current?.emit({ type: 'ready', name: profileRef.current.name });
         setDeviceProfile(profileRef.current);
         setTheme(
           window.localStorage.getItem(THEME_STORAGE_KEY) === 'light'
@@ -301,6 +376,7 @@ export default function HomePage() {
           case 'peers': {
             peersRef.current = msg.peers;
             setPeers(msg.peers);
+            emitPeers();
             break;
           }
           case 'peer-joined': {
@@ -314,6 +390,7 @@ export default function HomePage() {
               : [...peersRef.current, msg.peer];
             peersRef.current = nextPeers;
             setPeers(nextPeers);
+            emitPeers();
             break;
           }
           case 'peer-left': {
@@ -322,6 +399,7 @@ export default function HomePage() {
             );
             peersRef.current = nextPeers;
             setPeers(nextPeers);
+            emitPeers();
             manager.closePeer(msg.peerId);
             callController.handlePeerLeft(msg.peerId);
             break;
@@ -330,6 +408,12 @@ export default function HomePage() {
             activeKeyRef.current = msg.key;
             setActiveKey(msg.key);
             setKeyError(null);
+            bridgeRef.current?.emit({
+              type: 'key-created',
+              key: msg.key,
+              expiresAt: msg.expiresAt,
+              link: `${window.location.origin}/?key=${encodeURIComponent(msg.key)}`,
+            });
             break;
           }
           case 'key-joined': {
@@ -338,10 +422,13 @@ export default function HomePage() {
             setKeyError(null);
             peersRef.current = msg.peers;
             setPeers(msg.peers);
+            bridgeRef.current?.emit({ type: 'key-joined', key: msg.key });
+            emitPeers();
             break;
           }
           case 'key-error': {
             setKeyError(msg.message);
+            bridgeRef.current?.emit({ type: 'key-error', message: msg.message });
             break;
           }
           case 'signal': {
@@ -361,9 +448,23 @@ export default function HomePage() {
 
       ws.onclose = () => {
         setConnectionStatus('disconnected');
-        if (!isUnmounted) {
+        bridgeRef.current?.emit({ type: 'connection', status: 'disconnected' });
+        if (isUnmounted) return;
+        if (!embedded) {
           reconnectTimer = window.setTimeout(connect, 2500);
+          return;
         }
+        // Embedded: back off (2.5 s up to 60 s) and wait quietly while the Mac is offline.
+        if (!navigator.onLine) {
+          waitingForOnline = true;
+          window.addEventListener('online', handleOnline);
+          return;
+        }
+        reconnectTimer = window.setTimeout(
+          connect,
+          embedReconnectDelay(reconnectAttempt),
+        );
+        reconnectAttempt += 1;
       };
     }
 
@@ -371,9 +472,12 @@ export default function HomePage() {
 
     return () => {
       isUnmounted = true;
+      window.removeEventListener('online', handleOnline);
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
+      bridgeRef.current?.dispose();
+      bridgeRef.current = null;
       manager.closeAll();
       callController.destroy();
       socketRef.current?.close();
@@ -585,6 +689,11 @@ export default function HomePage() {
       : peers.length === 0
         ? 'SCANNING WI-FI'
         : `${peers.length} ${peers.length === 1 ? 'DEVICE' : 'DEVICES'} NEARBY`;
+
+  if (isEmbed) {
+    // Vela draws the UI natively; rendering nothing here keeps the radar, mini game and animations off (no CPU while idle).
+    return <div aria-hidden="true" />;
+  }
 
   return (
     <div className="relative flex min-h-screen flex-col justify-between overflow-x-hidden text-[var(--text-primary)]">
