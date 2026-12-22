@@ -35,7 +35,7 @@ flowchart TB
    - Private/LAN IPs (`192.168.x.x`, `10.x.x.x`, `172.16-31.x.x`, `127.0.0.1`) are grouped into `local-lan`. In production behind a reverse proxy, devices on the same Wi-Fi share the same public IP group (`net:<ip>`).
    - Devices in the same group automatically appear on each other's radar.
 2. **Different Networks (6-Digit Pairing Key):**
-   - Clicking **Remote Key -> Generate pairing key** creates an in-memory 6-digit code (`XXX-XXX`) with a 30-minute TTL.
+   - Clicking **Remote Key -> Generate pairing key** creates an in-memory 6-digit code (`XXX-XXX`) with a 30-minute TTL. The room is kept until then even if everyone's connection drops (the page rejoins by itself); it ends early only when the last member leaves it.
    - Sharing the code, QR code, or `/?key=XXX-XXX` link pairs both devices into the same room so they can exchange WebRTC offers/answers.
 
 Every message on `/ws` is validated (`src/lib/client-message.ts`) before it is used or relayed: a wrong type or unknown value is ignored, unknown fields are dropped, and frames are limited to 256 KiB.
@@ -71,4 +71,4 @@ Limits:
 - **Chunked Flow Control:** Files are streamed in 64 KB binary frames prefixed with a 36-byte transfer UUID, respecting `RTCDataChannel.bufferedAmountLowThreshold`.
 - **Encryption:**
   - **Every transfer:** Protected in transit by WebRTC's mandatory **DTLS** encryption.
-  - **Key-paired transfers on HTTPS / `localhost`:** Adds an extra **AES-256-GCM** encryption layer per chunk using a key derived from the pairing key and a random 16-byte salt via PBKDF2 (`100,000` iterations, SHA-256).
+  - **Key-paired transfers on HTTPS / `localhost`** (only to devices in the key room; a same-Wi-Fi device outside it gets no extra layer): Adds an extra **AES-256-GCM** encryption layer per chunk using a key derived from the pairing key and a random 16-byte salt via PBKDF2 (`100,000` iterations, SHA-256).

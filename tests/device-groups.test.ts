@@ -4,6 +4,7 @@ import {
   EMPTY_ROSTER,
   groupPeers,
   isDeviceConnection,
+  isKeyConnection,
   resolveSelection,
   updateRoster,
   type Roster,
@@ -33,6 +34,16 @@ function roster(...connections: PeerDevice[]): Roster {
 function ids(value: Roster): string[] {
   return groupPeers(value).map((item) => item.id);
 }
+
+test('only a connection in the key room counts as a key peer', () => {
+  const tabs: PeerDevice[] = [
+    peer('a', { deviceId: 'd' }),
+    peer('b', { deviceId: 'd', scope: 'key' }),
+  ];
+  assert.equal(isKeyConnection(tabs, 'b'), true);
+  assert.equal(isKeyConnection(tabs, 'a'), false);
+  assert.equal(isKeyConnection(tabs, 'gone'), false);
+});
 
 test('connections of one device make one entry', () => {
   assert.deepEqual(ids(roster(a1, b, a2)), ['a2', 'b']);

@@ -47,6 +47,7 @@ import {
   EMPTY_ROSTER,
   getGroupKey,
   groupPeers,
+  isKeyConnection,
   isDeviceConnection,
   resolveSelection,
   updateRoster,
@@ -246,6 +247,8 @@ export default function HomePage() {
         return match ? match.name : 'Peer Device';
       },
       getPairingPassphrase: () => activeKeyRef.current,
+      isKeyPeer: (peerId) =>
+        isKeyConnection(rosterRef.current.connections, peerId),
       onTransferUpdate: upsertTransfer,
     });
     managerRef.current = manager;
@@ -393,6 +396,10 @@ export default function HomePage() {
     let waitingForOnline = false;
     let hasRegistered = false;
     let registeredSecret: string | null = null;
+    /** A `?key=` link is joined until the server has answered once. */
+    let isUrlKeyAnswered = false;
+    /** True while the join-key sent after a reconnect has no answer. */
+    let isRejoiningKey = false;
     const handleOnline = (): void => {
       if (!waitingForOnline || isUnmounted) return;
       waitingForOnline = false;
@@ -414,6 +421,7 @@ export default function HomePage() {
           type: 'ready',
           name: profileRef.current.name,
           linked: isDeviceLinked(),
+          keySessions: true,
         });
         linkController.refresh();
         setDeviceProfile(profileRef.current);
@@ -470,7 +478,16 @@ export default function HomePage() {
         const urlParams = new URLSearchParams(window.location.search);
         const keyFromUrl = urlParams.get('key');
         const isCallInvite = urlParams.get('call') === '1';
-        if (keyFromUrl) {
+        // The key in use survives a reconnect: the server keeps its room until it expires.
+        isRejoiningKey = activeKeyRef.current !== null;
+        if (activeKeyRef.current) {
+          ws.send(
+            JSON.stringify({
+              type: 'join-key',
+              key: activeKeyRef.current,
+            } satisfies ClientMessage),
+          );
+        } else if (keyFromUrl && !isUrlKeyAnswered) {
           if (isCallInvite) {
             setPendingCallLinkKey(keyFromUrl);
           } else {
@@ -534,6 +551,8 @@ export default function HomePage() {
             break;
           }
           case 'key-created': {
+            isUrlKeyAnswered = true;
+            isRejoiningKey = false;
             activeKeyRef.current = msg.key;
             setActiveKey(msg.key);
             setKeyError(null);
@@ -546,6 +565,8 @@ export default function HomePage() {
             break;
           }
           case 'key-joined': {
+            isUrlKeyAnswered = true;
+            isRejoiningKey = false;
             activeKeyRef.current = msg.key;
             setActiveKey(msg.key);
             setKeyError(null);
@@ -554,6 +575,13 @@ export default function HomePage() {
             break;
           }
           case 'key-error': {
+            isUrlKeyAnswered = true;
+            // A wrong code typed while a key is active leaves that key alone.
+            if (msg.ended || isRejoiningKey) {
+              isRejoiningKey = false;
+              activeKeyRef.current = null;
+              setActiveKey(null);
+            }
             setKeyError(msg.message);
             bridgeRef.current?.emit({ type: 'key-error', message: msg.message });
             break;
@@ -631,14 +659,17 @@ export default function HomePage() {
       if (previous?.readyState !== WebSocket.OPEN) return;
       previous.onopen = previous.onmessage = previous.onclose = null;
       linkController.handleDisconnect();
-      previous.close();
       manager.closeAll();
-      // The server drops the pairing room with the old connection.
+      // The pairing key was for the old identity: leave it, or the server would keep it open.
       if (activeKeyRef.current) {
+        previous.send(
+          JSON.stringify({ type: 'leave-key' } satisfies ClientMessage),
+        );
         activeKeyRef.current = null;
         setActiveKey(null);
         bridgeRef.current?.emit({ type: 'key-left' });
       }
+      previous.close();
       applyConnections([]);
       connect();
     };

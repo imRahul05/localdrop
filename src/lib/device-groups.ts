@@ -44,6 +44,16 @@ export function groupPeers({ connections, order }: Roster): PeerDevice[] {
   return order.flatMap((key) => best.get(key) ?? []);
 }
 
+/** True when this connection is in our pairing key room, whatever its device's other tabs are. */
+export function isKeyConnection(
+  connections: PeerDevice[],
+  connectionId: string,
+): boolean {
+  return connections.some(
+    (peer) => peer.id === connectionId && peer.scope === 'key',
+  );
+}
+
 /** True when the connection `connectionId` belongs to the same device as `device`. */
 export function isDeviceConnection(
   connections: PeerDevice[],

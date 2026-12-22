@@ -161,6 +161,8 @@ export interface PeerTransferCallbacks {
   sendSignal: (payload: ClientSignalPayload) => void;
   getPeerName: (peerId: string) => string;
   getPairingPassphrase: () => string | null;
+  /** True for a connection that is in this page's key room, so it holds the passphrase. */
+  isKeyPeer: (peerId: string) => boolean;
   onTransferUpdate: (item: FileTransferItem) => void;
 }
 
@@ -238,6 +240,13 @@ export class PeerTransferManager {
     };
   }
 
+  /** The key encrypts only what goes to its holders: anyone else would save ciphertext. */
+  private passphraseFor(peerId: string): string | null {
+    return this.callbacks.isKeyPeer(peerId)
+      ? this.callbacks.getPairingPassphrase()
+      : null;
+  }
+
   public async sendTextToPeers(
     peerIds: string[],
     text: string,
@@ -287,11 +296,25 @@ export class PeerTransferManager {
       return;
     }
 
+    // A swarm shares one AES key and relays between its members, so key holders and others
+    // are sent to as separate groups.
+    const keyed = peerIds.filter((id) => this.passphraseFor(id) !== null);
+    if (keyed.length > 0 && keyed.length < peerIds.length) {
+      await Promise.all([
+        this.sendFilesToPeers(keyed, files),
+        this.sendFilesToPeers(
+          peerIds.filter((id) => !keyed.includes(id)),
+          files,
+        ),
+      ]);
+      return;
+    }
+    const passphrase = this.passphraseFor(peerIds[0]);
+
     const channels = await Promise.all(
       peerIds.map((peerId) => this.ensureChannel(peerId)),
     );
 
-    const passphrase = this.callbacks.getPairingPassphrase();
     const canAes = Boolean(passphrase && isWebCryptoAvailable());
 
     for (const file of files) {
@@ -383,9 +406,9 @@ export class PeerTransferManager {
   }
 
   public async sendFilesToPeer(peerId: string, files: File[]): Promise<void> {
+    const passphrase = this.passphraseFor(peerId);
     const channel = await this.ensureChannel(peerId);
     const chunkSize = this.getEffectiveChunkSize(peerId);
-    const passphrase = this.callbacks.getPairingPassphrase();
     const canAes = Boolean(passphrase && isWebCryptoAvailable());
 
     for (const file of files) {
@@ -898,6 +921,10 @@ export class PeerTransferManager {
         if (msg.isAesEncrypted && passphrase && isWebCryptoAvailable()) {
           aesKey = await deriveAesKey(passphrase, msg.saltBase64);
         }
+        if (msg.isAesEncrypted && !aesKey) {
+          this.rejectUnreadableOffer(peerId, msg);
+          break;
+        }
 
         const state: IncomingTransferState = {
           transferId: msg.transferId,
@@ -1078,6 +1105,74 @@ export class PeerTransferManager {
         break;
       }
     }
+  }
+
+  /** Encrypted with a key this page does not hold: refuse it rather than save ciphertext. */
+  private rejectUnreadableOffer(peerId: string, msg: FileOfferControl): void {
+    const channel = this.channels.get(peerId);
+    if (channel && channel.readyState === 'open') {
+      const declineMsg: FileDeclineControl = {
+        kind: 'file-decline',
+        transferId: msg.transferId,
+      };
+      channel.send(JSON.stringify(declineMsg));
+    }
+    this.callbacks.onTransferUpdate({
+      transferId: msg.transferId,
+      peerId,
+      peerName: this.callbacks.getPeerName(peerId),
+      itemKind: 'file',
+      direction: 'receive',
+      fileName: msg.name,
+      fileSize: msg.size,
+      mimeType: msg.mimeType,
+      progress: 0,
+      bytesTransferred: 0,
+      speedBps: 0,
+      status: 'error',
+      isAesEncrypted: true,
+      errorMessage:
+        'Encrypted with a pairing key this device does not have. Join the key, then ask for the file again.',
+    });
+  }
+
+  /** A chunk would not decrypt (a different key): drop the whole file. */
+  private failIncoming(inc: IncomingTransferState): void {
+    if (inc.isCompleted) return;
+    inc.isCompleted = true;
+    if (inc.stallTimer !== undefined) {
+      window.clearInterval(inc.stallTimer);
+    }
+    const channel = this.channels.get(inc.peerId);
+    if (channel && channel.readyState === 'open') {
+      const cancelMsg: FileCancelControl = {
+        kind: 'file-cancel',
+        transferId: inc.transferId,
+      };
+      channel.send(JSON.stringify(cancelMsg));
+    }
+    void inc.opfsWriter?.abort();
+    if (inc.swarmId) {
+      this.swarmToIncomingId.delete(inc.swarmId);
+    }
+    this.incoming.delete(inc.transferId);
+    this.callbacks.onTransferUpdate({
+      transferId: inc.transferId,
+      peerId: inc.peerId,
+      peerName: this.callbacks.getPeerName(inc.peerId),
+      itemKind: 'file',
+      direction: 'receive',
+      fileName: inc.name,
+      fileSize: inc.size,
+      mimeType: inc.mimeType,
+      progress: 0,
+      bytesTransferred: 0,
+      speedBps: 0,
+      status: 'error',
+      isAesEncrypted: true,
+      errorMessage:
+        'Could not decrypt the file: the pairing keys do not match.',
+    });
   }
 
   private getEffectiveChunkSize(peerId: string): number {
@@ -1330,9 +1425,15 @@ export class PeerTransferManager {
       }
     }
 
-    const plainBytes = inc.aesKey
-      ? await decryptChunk(inc.aesKey, rawPayload)
-      : rawPayload;
+    let plainBytes: Uint8Array = rawPayload;
+    if (inc.aesKey) {
+      try {
+        plainBytes = await decryptChunk(inc.aesKey, rawPayload);
+      } catch {
+        this.failIncoming(inc);
+        return;
+      }
+    }
 
     if (inc.opfsWriter) {
       await inc.opfsWriter.writeAt(chunkIndex * inc.chunkSize, plainBytes);

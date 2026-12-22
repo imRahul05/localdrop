@@ -173,6 +173,8 @@ export interface KeyJoinedMessage {
 export interface KeyErrorMessage {
   type: 'key-error';
   message: string;
+  /** The key this client was using is over (not just a failed attempt to join one). */
+  ended?: boolean;
 }
 
 export interface PeerJoinedMessage {
