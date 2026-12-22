@@ -1,9 +1,10 @@
 import { createServer, IncomingMessage } from 'node:http';
 import { networkInterfaces } from 'node:os';
-import { randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import next from 'next';
 import { WebSocket, WebSocketServer } from 'ws';
 import { resolveIceServers } from './src/lib/turn-adapter';
+import { DEVICE_SECRET_PATTERN } from './src/types/signaling';
 import type {
   ClientMessage,
   DeviceKind,
@@ -14,6 +15,9 @@ import type {
 interface ConnectedClient {
   id: string;
   clientKey: string | null;
+  deviceId: string | null;
+  /** 0 until the client has registered. */
+  activeSeq: number;
   socket: WebSocket;
   lanGroup: string;
   keyRoom: string | null;
@@ -39,9 +43,12 @@ const KEY_TTL_MS = 30 * 60 * 1000;
 const HEARTBEAT_INTERVAL_MS = 25_000;
 const KEY_RATE_WINDOW_MS = 60_000;
 const MAX_KEY_FAILS_PER_MIN = 5;
+const REPLACED_CLOSE_CODE = 4001;
+const REPLACED_TERMINATE_MS = 5_000;
 
 const clients = new Map<string, ConnectedClient>();
 const keyRooms = new Map<string, KeyRoom>();
+let activeSeqCounter = 0;
 
 const IGNORED_IFACE_PREFIXES = [
   'utun',
@@ -128,6 +135,21 @@ function sendJson(socket: WebSocket, message: ServerMessage): void {
   }
 }
 
+function deriveDeviceId(secret: unknown): string | null {
+  if (typeof secret !== 'string' || !DEVICE_SECRET_PATTERN.test(secret)) {
+    return null;
+  }
+  return createHash('sha256')
+    .update(`localdrop-device-v1:${secret}`)
+    .digest('base64url')
+    .slice(0, 22);
+}
+
+/** Connections without a device id are each their own device. */
+function isSameDevice(a: ConnectedClient, b: ConnectedClient): boolean {
+  return a.deviceId !== null && a.deviceId === b.deviceId;
+}
+
 function toPeerDevice(
   client: ConnectedClient,
   scope: 'lan' | 'key',
@@ -140,6 +162,8 @@ function toPeerDevice(
     browser: client.browser,
     model: client.model || undefined,
     scope,
+    deviceId: client.deviceId ?? undefined,
+    activeSeq: client.activeSeq,
   };
 }
 
@@ -147,7 +171,9 @@ function getVisiblePeersFor(viewer: ConnectedClient): PeerDevice[] {
   const visible = new Map<string, PeerDevice>();
 
   for (const other of clients.values()) {
-    if (other.id === viewer.id) continue;
+    if (other.id === viewer.id || isSameDevice(other, viewer)) continue;
+    // An unregistered socket may turn out to be this device; it is announced when it registers.
+    if (other.activeSeq === 0) continue;
     if (other.lanGroup === viewer.lanGroup) {
       visible.set(other.id, toPeerDevice(other, 'lan'));
     }
@@ -159,7 +185,7 @@ function getVisiblePeersFor(viewer: ConnectedClient): PeerDevice[] {
       for (const memberId of room.memberIds) {
         if (memberId === viewer.id) continue;
         const member = clients.get(memberId);
-        if (member) {
+        if (member && !isSameDevice(member, viewer)) {
           visible.set(member.id, toPeerDevice(member, 'key'));
         }
       }
@@ -172,7 +198,7 @@ function getVisiblePeersFor(viewer: ConnectedClient): PeerDevice[] {
 function notifyPeerJoinedLan(joined: ConnectedClient): void {
   const peer = toPeerDevice(joined, 'lan');
   for (const other of clients.values()) {
-    if (other.id === joined.id) continue;
+    if (other.id === joined.id || isSameDevice(other, joined)) continue;
     if (other.lanGroup === joined.lanGroup) {
       sendJson(other.socket, { type: 'peer-joined', peer });
     }
@@ -190,7 +216,7 @@ function notifyPeerLeftLan(departedId: string, lanGroup: string): void {
 
 function notifyPeerUpdated(updated: ConnectedClient): void {
   for (const other of clients.values()) {
-    if (other.id === updated.id) continue;
+    if (other.id === updated.id || isSameDevice(other, updated)) continue;
     if (updated.keyRoom && other.keyRoom === updated.keyRoom) {
       sendJson(other.socket, {
         type: 'peer-joined',
@@ -269,6 +295,13 @@ function recordFailedKeyAttempt(client: ConnectedClient): void {
   client.failedKeyAttempts.push(Date.now());
 }
 
+/** The code tells a still-live page (a duplicated tab) to take a new client id. */
+function closeReplacedSocket(socket: WebSocket): void {
+  socket.close(REPLACED_CLOSE_CODE, 'Replaced by a newer connection');
+  const timer = setTimeout(() => socket.terminate(), REPLACED_TERMINATE_MS);
+  socket.once('close', () => clearTimeout(timer));
+}
+
 function parseClientMessage(raw: string): ClientMessage | null {
   try {
     const parsed = JSON.parse(raw) as ClientMessage;
@@ -300,11 +333,13 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
             leaveCurrentKeyRoom(existing);
             clients.delete(existing.id);
             notifyPeerLeftLan(existing.id, oldGroup);
-            existing.socket.terminate();
+            closeReplacedSocket(existing.socket);
           }
         }
       }
 
+      client.deviceId = deriveDeviceId(msg.deviceSecret);
+      client.activeSeq = ++activeSeqCounter;
       client.name = msg.name.slice(0, 40) || 'Unnamed Device';
       client.deviceKind = msg.deviceKind;
       client.os = msg.os.slice(0, 24);
@@ -332,6 +367,21 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
       if (typeof msg.model === 'string' && msg.model.trim().length > 0) {
         client.model = msg.model.trim().slice(0, 32);
       }
+      notifyPeerUpdated(client);
+      break;
+    }
+
+    case 'active': {
+      if (!client.deviceId) return;
+      const isLatest = Array.from(clients.values()).every(
+        (other) =>
+          other.id === client.id ||
+          !isSameDevice(other, client) ||
+          other.activeSeq < client.activeSeq,
+      );
+      // Nothing changes for viewers, so say nothing.
+      if (isLatest) return;
+      client.activeSeq = ++activeSeqCounter;
       notifyPeerUpdated(client);
       break;
     }
@@ -464,6 +514,8 @@ async function bootstrap(): Promise<void> {
     const client: ConnectedClient = {
       id,
       clientKey: null,
+      deviceId: null,
+      activeSeq: 0,
       socket,
       lanGroup,
       keyRoom: null,
@@ -483,11 +535,13 @@ async function bootstrap(): Promise<void> {
     });
 
     socket.on('message', (data) => {
+      if (!clients.has(id)) return; // replaced, waiting to close
       client.isAlive = true;
       handleClientMessage(client, data.toString());
     });
 
     socket.on('close', () => {
+      if (!clients.has(id)) return;
       const group = client.lanGroup;
       leaveCurrentKeyRoom(client);
       clients.delete(id);

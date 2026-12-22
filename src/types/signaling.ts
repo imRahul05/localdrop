@@ -25,7 +25,14 @@ export interface PeerDevice {
   browser: string;
   model?: string;
   scope: RoomScope;
+  /** Shared by every connection (tab) of one browser; absent for clients that send no device secret. */
+  deviceId?: string;
+  /** Higher means this connection registered or was focused more recently. */
+  activeSeq?: number;
 }
+
+/** 32 random bytes as unpadded base64url. */
+export const DEVICE_SECRET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 export interface IceCandidatePayload {
   candidate: string;
@@ -37,6 +44,8 @@ export interface IceCandidatePayload {
 export interface RegisterPayload {
   type: 'register';
   clientId?: string;
+  /** Only ever sent to the server, which derives `deviceId` from it. */
+  deviceSecret?: string;
   name: string;
   deviceKind: DeviceKind;
   os: string;
@@ -48,6 +57,10 @@ export interface RenamePayload {
   type: 'rename';
   name: string;
   model?: string;
+}
+
+export interface ActivePayload {
+  type: 'active';
 }
 
 export interface CreateKeyPayload {
@@ -83,6 +96,7 @@ export interface ClientCallControlPayload {
 export type ClientMessage =
   | RegisterPayload
   | RenamePayload
+  | ActivePayload
   | CreateKeyPayload
   | JoinKeyPayload
   | LeaveKeyPayload

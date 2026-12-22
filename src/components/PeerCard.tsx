@@ -190,7 +190,7 @@ export function PeerCard({
         </div>
       </button>
 
-      {onToggleTrust ? (
+      {onToggleTrust && peer.deviceId ? (
         <button
           type="button"
           onClick={() => onToggleTrust(peer)}
