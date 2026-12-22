@@ -8,6 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { WebSocket } from 'ws';
 import type {
   ClientMessage,
+  DeviceKind,
   PeerDevice,
   ServerMessage,
 } from '../src/types/signaling';
@@ -105,6 +106,10 @@ async function register(
     clientId?: string;
     ip?: string;
     background?: boolean;
+    linked?: boolean;
+    deviceKind?: DeviceKind;
+    os?: string;
+    browser?: string;
   } = {},
 ): Promise<TestClient> {
   const client = await open(options.ip);
@@ -113,10 +118,11 @@ async function register(
     clientId: options.clientId,
     deviceSecret: options.secret,
     background: options.background,
+    linked: options.linked,
     name,
-    deviceKind: 'desktop',
-    os: 'macOS',
-    browser: 'Chrome',
+    deviceKind: options.deviceKind ?? 'desktop',
+    os: options.os ?? 'macOS',
+    browser: options.browser ?? 'Chrome',
   });
   await settle();
   return client;
@@ -274,4 +280,260 @@ test('a reused client id closes the older socket with 4001', async () => {
   const [code] = await closed;
   assert.equal(code, 4001);
   assert.deepEqual(names(viewer), ['newer']);
+});
+
+const of = <T extends ServerMessage['type']>(client: TestClient, type: T) =>
+  client.messages.filter(
+    (m): m is Extract<ServerMessage, { type: T }> => m.type === type,
+  );
+const last = <T extends ServerMessage['type']>(client: TestClient, type: T) => {
+  const found = of(client, type).at(-1);
+  assert.ok(found, `no ${type} message`);
+  return found;
+};
+
+async function createCode(host: TestClient): Promise<string> {
+  host.send({ type: 'create-link' });
+  await settle();
+  return last(host, 'link-created').code;
+}
+
+async function join(joiner: TestClient, code: string): Promise<void> {
+  joiner.send({ type: 'join-link', code });
+  await settle();
+}
+
+async function approve(host: TestClient, deviceSecret: string): Promise<void> {
+  const { requestId } = last(host, 'link-request');
+  host.send({ type: 'approve-link', requestId, deviceSecret });
+  await settle();
+}
+
+const wrongCode = (code: string): string =>
+  code === '000-000' ? '000-001' : '000-000';
+
+test('linking gives the joiner the host secret, only after approval', async () => {
+  await reset();
+  const hostSecret = newSecret();
+  const joinerSecret = newSecret();
+  const host = await register('host', { secret: hostSecret, clientId: 'h' });
+  const joiner = await register('joiner', {
+    secret: joinerSecret,
+    clientId: 'j',
+    browser: 'Safari',
+  });
+  const third = await register('third', { secret: newSecret() });
+
+  const before = Date.now();
+  const code = await createCode(host);
+  assert.match(code, /^\d{3}-\d{3}$/);
+  const ttl = last(host, 'link-created').expiresAt - before;
+  assert.ok(ttl > 4 * 60_000 && ttl <= 5 * 60_000 + 1000);
+
+  await join(joiner, code);
+  const request = last(host, 'link-request');
+  const pending = last(joiner, 'link-pending');
+  assert.equal(request.check, pending.check);
+  assert.ok(request.check >= 10 && request.check <= 99);
+  assert.equal(request.browser, 'Safari');
+  assert.equal(pending.name, 'host');
+  assert.ok(!joiner.raw.join('').includes(hostSecret));
+
+  await approve(host, hostSecret);
+  assert.equal(last(joiner, 'link-approved').deviceSecret, hostSecret);
+  assert.equal(last(joiner, 'link-approved').name, 'host');
+  assert.equal(last(host, 'link-done').browser, 'Safari');
+  assert.ok(!third.raw.join('').includes(hostSecret));
+  assert.ok(!third.raw.join('').includes(joinerSecret));
+  assert.ok(!host.raw.join('').includes(hostSecret));
+  assert.ok(!host.raw.join('').includes(joinerSecret));
+
+  const linked = await register('host', {
+    secret: hostSecret,
+    clientId: 'j',
+    linked: true,
+  });
+  assert.deepEqual(names(linked), ['third']);
+  assert.deepEqual(names(host), ['third']);
+  const cards = third.peers();
+  assert.equal(cards.length, 2);
+  assert.equal(cards[0].deviceId, cards[1].deviceId);
+
+  // The code worked once.
+  const late = await register('late', { secret: newSecret() });
+  await join(late, code);
+  assert.match(last(late, 'link-error').message, /not found/);
+});
+
+test('only the owner can approve, and only with its own secret', async () => {
+  await reset();
+  const hostSecret = newSecret();
+  const host = await register('host', { secret: hostSecret });
+  const joiner = await register('joiner', { secret: newSecret() });
+  const intruder = await register('intruder', { secret: newSecret() });
+  await join(joiner, await createCode(host));
+  const { requestId } = last(host, 'link-request');
+
+  intruder.send({
+    type: 'approve-link',
+    requestId,
+    deviceSecret: hostSecret,
+  });
+  intruder.send({ type: 'decline-link', requestId });
+  joiner.send({ type: 'approve-link', requestId, deviceSecret: hostSecret });
+  await settle();
+  assert.equal(of(intruder, 'link-error').length, 2);
+  assert.equal(of(joiner, 'link-approved').length, 0);
+
+  await approve(host, newSecret());
+  assert.equal(of(joiner, 'link-approved').length, 0);
+  assert.equal(of(host, 'link-done').length, 0);
+  await approve(host, hostSecret);
+  assert.equal(of(joiner, 'link-approved').length, 1);
+});
+
+test('decline, a second joiner, and either side ending', async () => {
+  await reset();
+  const secret = newSecret();
+  const host = await register('host', { secret });
+  const joiner = await register('joiner', { secret: newSecret() });
+  const second = await register('second', { secret: newSecret() });
+
+  let code = await createCode(host);
+  await join(joiner, code);
+  await join(second, code);
+  assert.match(last(second, 'link-error').message, /already being used/);
+  host.send({
+    type: 'decline-link',
+    requestId: last(host, 'link-request').requestId,
+  });
+  await settle();
+  assert.equal(last(joiner, 'link-ended').reason, 'declined');
+  await join(second, code);
+  assert.match(last(second, 'link-error').message, /not found/);
+
+  code = await createCode(host);
+  await join(joiner, code);
+  joiner.send({ type: 'cancel-link' });
+  await settle();
+  assert.equal(last(host, 'link-ended').reason, 'cancelled');
+  await approve(host, secret);
+  assert.equal(of(joiner, 'link-approved').length, 0);
+
+  await join(joiner, await createCode(host));
+  host.send({ type: 'cancel-link' });
+  await settle();
+  assert.equal(last(joiner, 'link-ended').reason, 'cancelled');
+
+  await join(joiner, await createCode(host));
+  joiner.socket.close();
+  await settle();
+  assert.equal(last(host, 'link-ended').reason, 'left');
+
+  await join(second, await createCode(host));
+  host.socket.close();
+  await settle();
+  assert.equal(last(second, 'link-ended').reason, 'left');
+});
+
+test('a new code replaces the old one', async () => {
+  await reset();
+  const host = await register('host', { secret: newSecret() });
+  const joiner = await register('joiner', { secret: newSecret() });
+  const other = await register('other', { secret: newSecret() });
+  const first = await createCode(host);
+  await join(joiner, first);
+  const next = await createCode(host);
+  assert.equal(last(joiner, 'link-ended').reason, 'cancelled');
+  await join(other, first);
+  assert.match(last(other, 'link-error').message, /not found/);
+  await join(other, next);
+  assert.equal(of(other, 'link-pending').length, 1);
+});
+
+test('different devices, the same device, and no device id are refused', async () => {
+  await reset();
+  const secret = newSecret();
+  const host = await register('host', { secret });
+  const code = await createCode(host);
+
+  const cases = [
+    { secret: newSecret(), os: 'Windows' },
+    { secret: newSecret(), deviceKind: 'mobile' as const },
+  ];
+  for (const options of cases) {
+    const joiner = await register('joiner', options);
+    await join(joiner, code);
+    assert.match(last(joiner, 'link-error').message, /same device/);
+  }
+  const sibling = await register('sibling', { secret });
+  await join(sibling, code);
+  assert.match(last(sibling, 'link-error').message, /already one device/);
+
+  const anonymous = await register('anonymous');
+  await join(anonymous, code);
+  assert.equal(of(anonymous, 'link-error').length, 1);
+  anonymous.send({ type: 'create-link' });
+  await settle();
+  assert.equal(of(anonymous, 'link-created').length, 0);
+
+  const elsewhere = await register('elsewhere', {
+    secret: newSecret(),
+    ip: '203.0.113.20',
+  });
+  await join(elsewhere, code);
+  assert.match(last(elsewhere, 'link-error').message, /same network/);
+  assert.equal(of(host, 'link-request').length, 0);
+});
+
+test('wrong codes are limited per connection and per network group', async () => {
+  await reset();
+  const ip = '203.0.113.30';
+  const host = await register('host', { secret: newSecret(), ip });
+  const code = await createCode(host);
+  const guesser = await register('guesser', { secret: newSecret(), ip });
+  for (let i = 0; i < 5; i += 1) await join(guesser, wrongCode(code));
+  await join(guesser, code);
+  assert.match(last(guesser, 'link-error').message, /Too many/);
+
+  const reconnected = await register('again', { secret: newSecret(), ip });
+  await join(reconnected, code);
+  assert.match(last(reconnected, 'link-error').message, /Too many/);
+  assert.equal(of(host, 'link-request').length, 0);
+});
+
+test('a rename reaches every connection of the device and nobody else', async () => {
+  await reset();
+  const secret = newSecret();
+  const chrome = await register('Old', { secret });
+  const safari = await register('Old', { secret, browser: 'Safari' });
+  const viewer = await register('viewer', { secret: newSecret() });
+
+  chrome.send({ type: 'rename', name: 'New' });
+  await settle();
+  assert.equal(last(safari, 'device-renamed').name, 'New');
+  assert.equal(of(chrome, 'device-renamed').length, 0);
+  assert.equal(of(viewer, 'device-renamed').length, 0);
+  assert.deepEqual(names(viewer), ['New', 'New']);
+
+  // Reporting only the model must not spread this connection's name again.
+  safari.send({ type: 'rename', model: 'Mac' });
+  await settle();
+  assert.equal(of(chrome, 'device-renamed').length, 0);
+
+  const returning = await register('Old', { secret, linked: true });
+  assert.equal(last(returning, 'device-renamed').name, 'New');
+  assert.deepEqual(names(viewer), ['New', 'New', 'New']);
+});
+
+test('active promotes across linked browsers', async () => {
+  await reset();
+  const secret = newSecret();
+  const viewer = await register('viewer', { secret: newSecret() });
+  const vela = await register('vela', { secret, browser: 'Vela' });
+  await register('chrome', { secret, linked: false });
+  assert.ok(seq(viewer, 'chrome') > seq(viewer, 'vela'));
+  vela.send({ type: 'active' });
+  await settle();
+  assert.ok(seq(viewer, 'vela') > seq(viewer, 'chrome'));
 });
