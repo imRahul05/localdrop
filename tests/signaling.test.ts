@@ -605,6 +605,76 @@ test('a bad or oversized frame closes only its sender', async () => {
   assert.doesNotMatch(serverErrors, /uncaughtException|Invalid|Max payload/i);
 });
 
+async function newKey(client: TestClient): Promise<string> {
+  client.send({ type: 'create-key' });
+  await settle();
+  const created = client.messages.filter((m) => m.type === 'key-created').at(-1);
+  assert.ok(created?.type === 'key-created');
+  return created.key;
+}
+
+async function joinKey(client: TestClient, key: string): Promise<ServerMessage> {
+  const count = client.messages.length;
+  client.send({ type: 'join-key', key });
+  await settle();
+  const reply = client.messages
+    .slice(count)
+    .find((m) => m.type === 'key-joined' || m.type === 'key-error');
+  assert.ok(reply);
+  return reply;
+}
+
+test('a key outlives its members dropping, but not the last one leaving', async () => {
+  await reset();
+  const host = await register('host', { clientId: 'host-tab' });
+  const key = await newKey(host);
+
+  host.socket.terminate();
+  await settle();
+  const guest = await register('guest', { ip: '203.0.113.7' });
+  assert.equal((await joinKey(guest, key)).type, 'key-joined');
+
+  guest.send({ type: 'leave-key' });
+  await settle();
+  assert.equal((await joinKey(guest, key)).type, 'key-error');
+});
+
+test('a replaced socket keeps the key, and rejoining it alone does not end it', async () => {
+  await reset();
+  const first = await register('host', { clientId: 'same-tab' });
+  const key = await newKey(first);
+  const second = await register('host', { clientId: 'same-tab' });
+  assert.equal((await joinKey(second, key)).type, 'key-joined');
+  assert.equal((await joinKey(second, key)).type, 'key-joined');
+  const guest = await register('guest', { ip: '203.0.113.7' });
+  assert.equal((await joinKey(guest, key)).type, 'key-joined');
+  assert.deepEqual(names(guest), ['host']);
+});
+
+test('key members see each other as key peers, also after registering again', async () => {
+  await reset();
+  const host = await register('host', { clientId: 'h' });
+  const guest = await register('guest');
+  const lan = await register('lan');
+  await joinKey(guest, await newKey(host));
+  const scope = (viewer: TestClient, name: string) =>
+    viewer.peers().find((p) => p.name === name)?.scope;
+
+  host.send({
+    type: 'register',
+    clientId: 'h',
+    name: 'host',
+    deviceKind: 'desktop',
+    os: 'macOS',
+    browser: 'Chrome',
+  });
+  await settle();
+  assert.equal(scope(guest, 'host'), 'key');
+  assert.equal(scope(host, 'guest'), 'key');
+  assert.equal(scope(lan, 'host'), 'lan');
+  assert.equal(scope(host, 'lan'), 'lan');
+});
+
 test('offers, answers, candidates and call control are relayed unchanged', async () => {
   await reset();
   const caller = await register('caller', { secret: newSecret() });

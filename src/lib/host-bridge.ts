@@ -64,7 +64,8 @@ export interface HostBridge {
 }
 
 export type HostEvent =
-  | { type: 'ready'; name: string; linked: boolean }
+  /** `keySessions`: the page rejoins its pairing key by itself after a reconnect. */
+  | { type: 'ready'; name: string; linked: boolean; keySessions: true }
   | LinkHostEvent
   | { type: 'connection'; status: 'connected' | 'disconnected' }
   | { type: 'peers'; peers: PeerDevice[] }

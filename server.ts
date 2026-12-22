@@ -49,6 +49,8 @@ const MAX_KEY_FAILS_PER_MIN = 5;
 const REPLACED_CLOSE_CODE = 4001;
 const REPLACED_TERMINATE_MS = 5_000;
 const LINK_TTL_MS = 5 * 60 * 1000;
+/** Rooms whose members all dropped are kept for a reconnect, up to this many. */
+const MAX_EMPTY_ROOMS = 1_000;
 /** Signaling is small: an SDP for video with every candidate is tens of KB. `ws` allows 100 MiB. */
 const MAX_MESSAGE_BYTES = 256 * 1024;
 
@@ -210,16 +212,6 @@ function getVisiblePeersFor(viewer: ConnectedClient): PeerDevice[] {
   return Array.from(visible.values());
 }
 
-function notifyPeerJoinedLan(joined: ConnectedClient): void {
-  const peer = toPeerDevice(joined, 'lan');
-  for (const other of clients.values()) {
-    if (other.id === joined.id || isSameDevice(other, joined)) continue;
-    if (other.lanGroup === joined.lanGroup) {
-      sendJson(other.socket, { type: 'peer-joined', peer });
-    }
-  }
-}
-
 function notifyPeerLeftLan(departedId: string, lanGroup: string): void {
   for (const other of clients.values()) {
     if (other.id === departedId) continue;
@@ -271,7 +263,23 @@ function generateUniqueCode(isTaken: (code: string) => boolean): string {
   return `${randomInt(100, 1000)}-${randomInt(100, 1000)}`;
 }
 
-function leaveCurrentKeyRoom(client: ConnectedClient): void {
+function capEmptyRooms(): void {
+  const empty = Array.from(keyRooms.values()).filter(
+    (room) => room.memberIds.size === 0,
+  );
+  for (const room of empty.slice(0, -MAX_EMPTY_ROOMS)) {
+    keyRooms.delete(room.code);
+  }
+}
+
+/**
+ * A dropped connection (`disconnected`) keeps an empty room until its TTL, so a shared link
+ * survives a network blip. Leaving on purpose as the last member ends the room.
+ */
+function leaveCurrentKeyRoom(
+  client: ConnectedClient,
+  disconnected = false,
+): void {
   if (!client.keyRoom) return;
   const previousCode = client.keyRoom;
   const room = keyRooms.get(previousCode);
@@ -280,7 +288,8 @@ function leaveCurrentKeyRoom(client: ConnectedClient): void {
   if (!room) return;
   room.memberIds.delete(client.id);
   if (room.memberIds.size === 0) {
-    keyRooms.delete(previousCode);
+    if (disconnected) capEmptyRooms();
+    else keyRooms.delete(previousCode);
   } else {
     broadcastPeersToRoom(previousCode);
   }
@@ -468,7 +477,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         for (const existing of Array.from(clients.values())) {
           if (existing.id !== client.id && existing.clientKey === incomingKey) {
             const oldGroup = existing.lanGroup;
-            leaveCurrentKeyRoom(existing);
+            leaveCurrentKeyRoom(existing, true);
             dropLink(existing, 'left');
             clients.delete(existing.id);
             notifyPeerLeftLan(existing.id, oldGroup);
@@ -505,7 +514,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         type: 'peers',
         peers: getVisiblePeersFor(client),
       });
-      notifyPeerJoinedLan(client);
+      notifyPeerUpdated(client);
       break;
     }
 
@@ -593,7 +602,8 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         return;
       }
 
-      leaveCurrentKeyRoom(client);
+      // Leaving the room being joined would delete it when this client is alone in it.
+      if (client.keyRoom !== normalized) leaveCurrentKeyRoom(client);
       room.memberIds.add(client.id);
       client.keyRoom = normalized;
 
@@ -738,7 +748,7 @@ async function bootstrap(): Promise<void> {
     socket.on('close', () => {
       if (!clients.has(id)) return;
       const group = client.lanGroup;
-      leaveCurrentKeyRoom(client);
+      leaveCurrentKeyRoom(client, true);
       dropLink(client, 'left');
       clients.delete(id);
       notifyPeerLeftLan(id, group);
@@ -770,6 +780,7 @@ async function bootstrap(): Promise<void> {
             sendJson(member.socket, {
               type: 'key-error',
               message: 'Pairing key expired.',
+              ended: true,
             });
             sendJson(member.socket, {
               type: 'peers',
