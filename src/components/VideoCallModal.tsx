@@ -14,6 +14,7 @@ import {
   Minimize2,
   Monitor,
   MonitorOff,
+  Paperclip,
   PhoneCall,
   PhoneOff,
   RefreshCw,
@@ -27,6 +28,7 @@ import {
   VolumeX,
   Wifi,
 } from 'lucide-react';
+import { InCallSharePanel } from '@/components/InCallSharePanel';
 import {
   MAX_CALL_PARTICIPANTS,
   VIDEO_QUALITY_PRESETS,
@@ -34,13 +36,14 @@ import {
   type VideoCallSnapshot,
   type VideoQualityPreset,
 } from '@/lib/video-call';
-import type { ConnectionRoute } from '@/lib/webrtc';
+import type { ConnectionRoute, FileTransferItem } from '@/lib/webrtc';
 import type { PeerDevice } from '@/types/signaling';
 
 interface VideoCallModalProps {
   call: VideoCallSnapshot;
   availablePeers: PeerDevice[];
   activeKey: string | null;
+  transfers: FileTransferItem[];
   onRingPeer: (peerId: string) => void;
   onRemoveParticipant: (peerId: string) => void;
   onToggleRemoteMute: (peerId: string) => void;
@@ -50,6 +53,12 @@ interface VideoCallModalProps {
   onSetQuality: (preset: VideoQualityPreset) => void;
   onToggleScreenShare: () => void;
   onToggleVoiceIsolation: () => void;
+  onSendFiles: (peerIds: string[], files: File[]) => Promise<void>;
+  onSendText: (peerIds: string[], text: string) => Promise<void>;
+  onAcceptFile: (transferId: string) => void;
+  onDeclineFile: (transferId: string) => void;
+  onAcceptAllFiles: (transferIds: string[]) => void;
+  onCancelTransfer: (transferId: string) => void;
   onEndCall: () => void;
 }
 
@@ -281,6 +290,7 @@ export function VideoCallModal({
   call,
   availablePeers,
   activeKey,
+  transfers,
   onRingPeer,
   onRemoveParticipant,
   onToggleRemoteMute,
@@ -290,13 +300,50 @@ export function VideoCallModal({
   onSetQuality,
   onToggleScreenShare,
   onToggleVoiceIsolation,
+  onSendFiles,
+  onSendText,
+  onAcceptFile,
+  onDeclineFile,
+  onAcceptAllFiles,
+  onCancelTransfer,
   onEndCall,
 }: VideoCallModalProps) {
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const [showQualityMenu, setShowQualityMenu] = useState(false);
   const [showInviteMenu, setShowInviteMenu] = useState(false);
+  const [showSharePanel, setShowSharePanel] = useState(false);
+  const [seenIncomingCount, setSeenIncomingCount] = useState(
+    () => transfers.filter((item) => item.direction === 'receive').length,
+  );
   const [isCopied, setIsCopied] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
+
+  const pendingIncomingFiles = transfers.filter(
+    (item) =>
+      item.itemKind === 'file' &&
+      item.direction === 'receive' &&
+      item.status === 'waiting-accept',
+  );
+  const totalIncomingCount = transfers.filter(
+    (item) => item.direction === 'receive',
+  ).length;
+  const unreadIncomingCount = showSharePanel
+    ? 0
+    : Math.max(0, totalIncomingCount - seenIncomingCount);
+  const badgeCount = Math.max(pendingIncomingFiles.length, unreadIncomingCount);
+  const latestPendingFile = pendingIncomingFiles[0] ?? null;
+
+  function handleToggleSharePanel(): void {
+    setShowSharePanel((prev) => {
+      const next = !prev;
+      if (next) {
+        setSeenIncomingCount(totalIncomingCount);
+        setShowQualityMenu(false);
+        setShowInviteMenu(false);
+      }
+      return next;
+    });
+  }
 
   const canScreenShare =
     typeof navigator !== 'undefined' &&
@@ -561,8 +608,57 @@ export function VideoCallModal({
         )}
       </div>
 
+      {/* In-Call Files & Chat Slide-Over Panel */}
+      {showSharePanel ? (
+        <InCallSharePanel
+          participants={call.participants}
+          transfers={transfers}
+          onSendFiles={onSendFiles}
+          onSendText={onSendText}
+          onAcceptFile={onAcceptFile}
+          onDeclineFile={onDeclineFile}
+          onAcceptAllFiles={onAcceptAllFiles}
+          onCancelTransfer={onCancelTransfer}
+          onClose={() => {
+            setSeenIncomingCount(totalIncomingCount);
+            setShowSharePanel(false);
+          }}
+        />
+      ) : null}
+
       {/* Bottom Floating Control Dock */}
       <footer className="relative z-30 flex flex-col items-center gap-2 px-3 pb-5 pt-2 sm:pb-6">
+        {/* Compact Toast for Incoming File Offer while Share Panel is Closed */}
+        {!showSharePanel && latestPendingFile ? (
+          <div className="animate-float-in mb-1 flex w-full max-w-sm items-center justify-between gap-2.5 rounded-2xl border border-emerald-500/40 bg-zinc-950/95 px-3.5 py-2.5 shadow-2xl backdrop-blur-xl">
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-xs font-semibold text-white">
+                {latestPendingFile.peerName} sent {latestPendingFile.fileName}
+              </p>
+              <p className="text-[10px] text-zinc-400">
+                {pendingIncomingFiles.length > 1
+                  ? `+${pendingIncomingFiles.length - 1} more waiting`
+                  : 'Tap Accept or open Files & Chat'}
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleToggleSharePanel}
+                className="rounded-lg border border-white/15 bg-white/10 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:bg-white/20"
+              >
+                View
+              </button>
+              <button
+                type="button"
+                onClick={() => onAcceptFile(latestPendingFile.transferId)}
+                className="rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500"
+              >
+                Accept
+              </button>
+            </div>
+          </div>
+        ) : null}
         {/* Add / Ring Peers Popover */}
         {showInviteMenu && invitablePeers.length > 0 ? (
           <div className="animate-float-in mb-1 w-full max-w-xs rounded-2xl border border-white/15 bg-zinc-950/95 p-2 shadow-2xl backdrop-blur-xl">
@@ -735,9 +831,30 @@ export function VideoCallModal({
 
           <button
             type="button"
+            onClick={handleToggleSharePanel}
+            aria-label="Share files or chat"
+            title="Files & Chat"
+            className={`relative inline-flex h-11 items-center gap-1.5 rounded-xl px-3 text-xs font-medium transition-colors ${
+              showSharePanel
+                ? 'bg-blue-600/30 text-blue-200 ring-1 ring-blue-500/50'
+                : 'bg-white/10 text-zinc-100 hover:bg-white/20'
+            }`}
+          >
+            <Paperclip className="h-4 w-4" />
+            <span className="hidden sm:inline">Share</span>
+            {badgeCount > 0 ? (
+              <span className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-emerald-500 px-1 font-mono text-[10px] font-bold text-slate-950 shadow-[0_0_10px_rgba(16,185,129,0.65)]">
+                {badgeCount}
+              </span>
+            ) : null}
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               setShowQualityMenu((prev) => !prev);
               setShowInviteMenu(false);
+              setShowSharePanel(false);
             }}
             aria-label="Select video quality"
             title="Video quality"

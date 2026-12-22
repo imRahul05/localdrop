@@ -1311,14 +1311,16 @@ export default function HomePage() {
         />
       ) : null}
 
-      {/* Floating AirDrop-style Incoming Offer Sheet (No Scrolling Needed on Mobile) */}
-      <IncomingOfferSheet
-        offers={pendingIncomingOffers}
-        onAccept={(id) => managerRef.current?.acceptIncomingTransfer(id)}
-        onDecline={(id) => managerRef.current?.declineIncomingTransfer(id)}
-        onAcceptAll={(ids) => managerRef.current?.acceptManyIncoming(ids)}
-        onDeclineAll={(ids) => managerRef.current?.declineManyIncoming(ids)}
-      />
+      {/* Floating AirDrop-style Incoming Offer Sheet (hidden during active call; shown inside call UI instead) */}
+      {!callState || callState.phase !== 'active' ? (
+        <IncomingOfferSheet
+          offers={pendingIncomingOffers}
+          onAccept={(id) => managerRef.current?.acceptIncomingTransfer(id)}
+          onDecline={(id) => managerRef.current?.declineIncomingTransfer(id)}
+          onAcceptAll={(ids) => managerRef.current?.acceptManyIncoming(ids)}
+          onDeclineAll={(ids) => managerRef.current?.declineManyIncoming(ids)}
+        />
+      ) : null}
 
       {/* Floating Incoming Call OR 1-Tap Invite Link Join Prompt */}
       {callState &&
@@ -1369,6 +1371,7 @@ export default function HomePage() {
               ),
           )}
           activeKey={activeKey}
+          transfers={transfers}
           onRingPeer={(peerId) => callControllerRef.current?.ringPeer(peerId)}
           onRemoveParticipant={(peerId) =>
             callControllerRef.current?.removeParticipant(peerId)
@@ -1392,6 +1395,18 @@ export default function HomePage() {
           onToggleVoiceIsolation={() =>
             void callControllerRef.current?.toggleVoiceIsolation()
           }
+          onSendFiles={async (peerIds, files) => {
+            if (!managerRef.current) return;
+            await managerRef.current.sendFilesToPeers(peerIds, files);
+          }}
+          onSendText={async (peerIds, text) => {
+            if (!managerRef.current) return;
+            await managerRef.current.sendTextToPeers(peerIds, text);
+          }}
+          onAcceptFile={(id) => managerRef.current?.acceptIncomingTransfer(id)}
+          onDeclineFile={(id) => managerRef.current?.declineIncomingTransfer(id)}
+          onAcceptAllFiles={(ids) => managerRef.current?.acceptManyIncoming(ids)}
+          onCancelTransfer={(id) => managerRef.current?.cancelTransfer(id)}
           onEndCall={() => callControllerRef.current?.endCall(true)}
         />
       ) : null}
