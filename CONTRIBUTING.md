@@ -20,6 +20,7 @@ Thank you for helping improve LocalDrop!
    npm run typecheck
    npm run lint
    npm run build
+   npm test
    ```
 4. Open a Pull Request against `main` with a clear summary of what changed and how you tested it.
 

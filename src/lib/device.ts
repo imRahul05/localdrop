@@ -1,4 +1,4 @@
-import type { DeviceKind } from '@/types/signaling';
+import { DEVICE_SECRET_PATTERN, type DeviceKind } from '@/types/signaling';
 
 export interface LocalDeviceProfile {
   name: string;
@@ -29,7 +29,8 @@ interface NavigatorWithUAData extends Navigator {
   userAgentData?: NavigatorUAData;
 }
 
-const STORAGE_KEY = 'localdrop_device_name';
+export const DEVICE_NAME_STORAGE_KEY = 'localdrop_device_name';
+const DEVICE_SECRET_KEY = 'localdrop_device_secret';
 const CODENAME_KEY = 'localdrop_device_codename';
 
 const ADJECTIVES = [
@@ -146,6 +147,33 @@ function getOrCreateCodename(): string {
   }
 }
 
+let memorySecret: string | null = null;
+
+/** Not randomUUID or subtle: both are missing on plain http LAN addresses. */
+function generateDeviceSecret(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+
+/** The secret shared by every tab of this browser. Never log it, show it or put it in a URL. */
+export function getOrCreateDeviceSecret(): string {
+  try {
+    const existing = window.localStorage.getItem(DEVICE_SECRET_KEY);
+    if (existing && DEVICE_SECRET_PATTERN.test(existing)) return existing;
+    window.localStorage.setItem(DEVICE_SECRET_KEY, generateDeviceSecret());
+    // Read back: another tab may have written at the same moment.
+    const stored = window.localStorage.getItem(DEVICE_SECRET_KEY);
+    if (stored && DEVICE_SECRET_PATTERN.test(stored)) return stored;
+  } catch {
+    // Storage is blocked: keep one secret for as long as this page lives.
+  }
+  memorySecret ??= generateDeviceSecret();
+  return memorySecret;
+}
+
 export function detectDeviceProfile(): LocalDeviceProfile {
   if (typeof window === 'undefined') {
     return {
@@ -160,7 +188,7 @@ export function detectDeviceProfile(): LocalDeviceProfile {
   const os = detectOs(ua);
   const browser = detectBrowser(ua);
   const deviceKind = detectDeviceKind(ua);
-  const savedName = window.localStorage.getItem(STORAGE_KEY);
+  const savedName = window.localStorage.getItem(DEVICE_NAME_STORAGE_KEY);
   const codename = getOrCreateCodename();
 
   return {
@@ -192,7 +220,7 @@ export function saveDeviceName(name: string): void {
   if (typeof window === 'undefined') return;
   const trimmed = name.trim().slice(0, 40);
   if (trimmed) {
-    window.localStorage.setItem(STORAGE_KEY, trimmed);
+    window.localStorage.setItem(DEVICE_NAME_STORAGE_KEY, trimmed);
   }
 }
 

@@ -40,7 +40,10 @@ interface HostCommandApi {
 }
 
 export interface HostBridgeDeps {
+  /** One entry per device: what the host is shown. */
   getPeers: () => PeerDevice[];
+  /** Every connection: the host may still hold one that no longer represents its device. */
+  getConnections: () => PeerDevice[];
   getManager: () => PeerTransferManager | null;
   getActiveKey: () => string | null;
   /** Forget the pairing key locally too, so later same-Wi-Fi sends are not encrypted with a key the receiver lacks. */
@@ -190,9 +193,10 @@ export function installHostBridge(deps: HostBridgeDeps): HostBridge | null {
     }
   }
 
+  /** Never rerouted: the host tracks its batch by the id it sent to. */
   function validPeerIds(raw: unknown): string[] {
-    const known = new Set(deps.getPeers().map((peer) => peer.id));
-    return strings(raw).filter((id) => known.has(id));
+    const connected = new Set(deps.getConnections().map((peer) => peer.id));
+    return Array.from(new Set(strings(raw).filter((id) => connected.has(id))));
   }
 
   async function sendFiles(peerIds: string[], files: File[], requestId: string): Promise<void> {

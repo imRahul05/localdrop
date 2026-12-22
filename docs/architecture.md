@@ -38,9 +38,17 @@ flowchart TB
    - Clicking **Remote Key -> Generate pairing key** creates an in-memory 6-digit code (`XXX-XXX`) with a 30-minute TTL.
    - Sharing the code, QR code, or `/?key=XXX-XXX` link pairs both devices into the same room so they can exchange WebRTC offers/answers.
 
+### Devices, tabs and identity
+
+- **Connection id:** every tab has its own, and it stays the address for signaling, transfers and calls.
+- **Device id:** each browser keeps a random 32-byte secret in `localStorage` and sends it when it registers. The server derives `deviceId` from its SHA-256 hash and passes on only that id; it does not keep or log the secret. Clients that send none are treated as one device per tab.
+- **One card per device:** tabs of one device never see each other. Others show one card for them, addressed to the tab holding the pairing key, otherwise the one registered or focused last (a tab that registered while hidden ranks below the others until you focus it). A selected device that leaves is never swapped for another.
+- **Trusted devices** are stored by `deviceId` and auto-accept files. Over plain `http` on a LAN the secret crosses the network unencrypted, so someone who can capture that traffic could copy it; use HTTPS where that matters.
+- **Testing locally:** use a second browser or a private window, since two tabs of one browser do not see each other. Browsers are not linked to each other.
+
 ## 3. File Transfer & Security
 
-- **Explicit Consent:** Transfers start with a `file-offer` control message. No bytes are sent until the receiver clicks **Accept**.
+- **Explicit Consent:** Transfers start with a `file-offer` control message. No bytes are sent until the receiver clicks **Accept**, or has trusted the sending device.
 - **Chunked Flow Control:** Files are streamed in 64 KB binary frames prefixed with a 36-byte transfer UUID, respecting `RTCDataChannel.bufferedAmountLowThreshold`.
 - **Encryption:**
   - **Every transfer:** Protected in transit by WebRTC's mandatory **DTLS** encryption.

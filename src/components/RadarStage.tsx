@@ -15,6 +15,8 @@ import {
   X,
 } from 'lucide-react';
 import { getDeviceAccent, type LocalDeviceProfile } from '@/lib/device';
+import { getGroupKey } from '@/lib/device-groups';
+import { isTrustedPeer } from '@/lib/trusted';
 import { extractFilesFromDrop } from '@/lib/zip';
 import type { PeerDevice } from '@/types/signaling';
 
@@ -23,12 +25,11 @@ interface RadarStageProps {
   peers: PeerDevice[];
   selectedPeerIds: string[];
   isMultiSelect: boolean;
-  trustedKeys: string[];
-  getTrustedKey: (peer: PeerDevice) => string;
-  getActiveProgress: (peerId: string) => number | undefined;
-  onSelectPeer: (peerId: string) => void;
+  trustedIds: string[];
+  getActiveProgress: (peer: PeerDevice) => number | undefined;
+  onSelectPeer: (groupKey: string) => void;
   onToggleTrust: (peer: PeerDevice) => void;
-  onDropFilesOnPeer: (peerId: string, files: File[]) => void;
+  onDropFilesOnPeer: (groupKey: string, files: File[]) => void;
   onRenameSelf: (name: string) => void;
 }
 
@@ -73,8 +74,7 @@ export function RadarStage({
   peers,
   selectedPeerIds,
   isMultiSelect,
-  trustedKeys,
-  getTrustedKey,
+  trustedIds,
   getActiveProgress,
   onSelectPeer,
   onToggleTrust,
@@ -83,7 +83,7 @@ export function RadarStage({
 }: RadarStageProps) {
   const [isEditingName, setIsEditingName] = useState(false);
   const [draftName, setDraftName] = useState('');
-  const [draggingPeerId, setDraggingPeerId] = useState<string | null>(null);
+  const [draggingKey, setDraggingKey] = useState<string | null>(null);
   const [preferredView, setPreferredView] = useState<'auto' | 'radar' | 'grid'>(
     'auto',
   );
@@ -111,8 +111,8 @@ export function RadarStage({
       : peers;
 
     return [...filtered].sort((a, b) => {
-      const aTrusted = trustedKeys.includes(getTrustedKey(a)) ? 1 : 0;
-      const bTrusted = trustedKeys.includes(getTrustedKey(b)) ? 1 : 0;
+      const aTrusted = isTrustedPeer(a, trustedIds) ? 1 : 0;
+      const bTrusted = isTrustedPeer(b, trustedIds) ? 1 : 0;
       if (aTrusted !== bTrusted) return bTrusted - aTrusted;
 
       const aRemote = a.scope === 'key' ? 1 : 0;
@@ -121,7 +121,7 @@ export function RadarStage({
 
       return a.name.localeCompare(b.name);
     });
-  }, [getTrustedKey, peers, searchQuery, trustedKeys]);
+  }, [peers, searchQuery, trustedIds]);
 
   const positionedPeers = peers.map((peer, index) => ({
     peer,
@@ -142,13 +142,13 @@ export function RadarStage({
 
   async function handlePeerDrop(
     event: React.DragEvent<HTMLElement>,
-    peerId: string,
+    groupKey: string,
   ): Promise<void> {
     event.preventDefault();
-    setDraggingPeerId(null);
+    setDraggingKey(null);
     const extracted = await extractFilesFromDrop(event.dataTransfer);
     if (extracted.length > 0) {
-      onDropFilesOnPeer(peerId, extracted);
+      onDropFilesOnPeer(groupKey, extracted);
     }
   }
 
@@ -250,9 +250,10 @@ export function RadarStage({
           <div className="grid max-h-[380px] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
             {sortedFilteredPeers.map((peer) => {
               const isSelected = selectedPeerIds.includes(peer.id);
-              const isTrusted = trustedKeys.includes(getTrustedKey(peer));
-              const isDragging = draggingPeerId === peer.id;
-              const progress = getActiveProgress(peer.id);
+              const isTrusted = isTrustedPeer(peer, trustedIds);
+              const groupKey = getGroupKey(peer);
+              const isDragging = draggingKey === groupKey;
+              const progress = getActiveProgress(peer);
               const isTransferring = typeof progress === 'number';
               const accent = getDeviceAccent(peer.name);
 
@@ -265,13 +266,13 @@ export function RadarStage({
 
               return (
                 <div
-                  key={peer.id}
+                  key={groupKey}
                   onDragOver={(event) => {
                     event.preventDefault();
-                    setDraggingPeerId(peer.id);
+                    setDraggingKey(groupKey);
                   }}
-                  onDragLeave={() => setDraggingPeerId(null)}
-                  onDrop={(event) => void handlePeerDrop(event, peer.id)}
+                  onDragLeave={() => setDraggingKey(null)}
+                  onDrop={(event) => void handlePeerDrop(event, groupKey)}
                   className={`relative flex items-center gap-3 rounded-2xl border p-3 transition-all ${
                     isDragging
                       ? 'border-blue-400 bg-blue-500/15'
@@ -282,7 +283,7 @@ export function RadarStage({
                 >
                   <button
                     type="button"
-                    onClick={() => onSelectPeer(peer.id)}
+                    onClick={() => onSelectPeer(groupKey)}
                     className="flex min-w-0 flex-1 items-center gap-3 text-left"
                   >
                     <div
@@ -313,22 +314,24 @@ export function RadarStage({
                     </div>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => onToggleTrust(peer)}
-                    title={
-                      isTrusted
-                        ? 'Trusted device (auto-accepts incoming files)'
-                        : 'Trust this device'
-                    }
-                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors ${
-                      isTrusted
-                        ? 'bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25'
-                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                    }`}
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                  </button>
+                  {peer.deviceId ? (
+                    <button
+                      type="button"
+                      onClick={() => onToggleTrust(peer)}
+                      title={
+                        isTrusted
+                          ? 'Trusted device (auto-accepts incoming files)'
+                          : 'Trust this device'
+                      }
+                      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors ${
+                        isTrusted
+                          ? 'bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25'
+                          : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                    </button>
+                  ) : null}
 
                   {isTransferring ? (
                     <div className="absolute inset-x-3 bottom-1 h-1 overflow-hidden rounded-full bg-[var(--bg-subtle)]">
@@ -387,7 +390,7 @@ export function RadarStage({
       >
         {selectedLines.map(({ peer, point }) => (
           <line
-            key={peer.id}
+            key={getGroupKey(peer)}
             x1="50"
             y1="50"
             x2={point.x}
@@ -422,9 +425,10 @@ export function RadarStage({
       {/* Orbiting Discovered Peers — orb centered exactly at (point.x%, point.y%) */}
       {positionedPeers.map(({ peer, point }, index) => {
         const isSelected = selectedPeerIds.includes(peer.id);
-        const isTrusted = trustedKeys.includes(getTrustedKey(peer));
-        const isDragging = draggingPeerId === peer.id;
-        const progress = getActiveProgress(peer.id);
+        const isTrusted = isTrustedPeer(peer, trustedIds);
+        const groupKey = getGroupKey(peer);
+        const isDragging = draggingKey === groupKey;
+        const progress = getActiveProgress(peer);
         const isTransferring = typeof progress === 'number';
         const accent = getDeviceAccent(peer.name);
 
@@ -443,7 +447,7 @@ export function RadarStage({
 
         return (
           <div
-            key={peer.id}
+            key={groupKey}
             style={{
               left: `${point.x}%`,
               top: `${point.y}%`,
@@ -455,13 +459,13 @@ export function RadarStage({
               type="button"
               aria-pressed={isSelected}
               aria-label={`Select ${peer.name}`}
-              onClick={() => onSelectPeer(peer.id)}
+              onClick={() => onSelectPeer(groupKey)}
               onDragOver={(event) => {
                 event.preventDefault();
-                setDraggingPeerId(peer.id);
+                setDraggingKey(groupKey);
               }}
-              onDragLeave={() => setDraggingPeerId(null)}
-              onDrop={(event) => void handlePeerDrop(event, peer.id)}
+              onDragLeave={() => setDraggingKey(null)}
+              onDrop={(event) => void handlePeerDrop(event, groupKey)}
               className={`group relative flex h-14 w-14 items-center justify-center rounded-full border bg-[var(--bg-surface-solid)] transition-all duration-200 hover:scale-105 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 sm:h-[68px] sm:w-[68px] ${
                 isDragging
                   ? 'scale-110 border-blue-400 text-blue-500 shadow-[0_0_0_6px_rgba(59,130,246,0.22),0_0_36px_rgba(59,130,246,0.45)]'
@@ -537,7 +541,7 @@ export function RadarStage({
             <div className="absolute left-1/2 top-full mt-2 flex -translate-x-1/2 flex-col items-center whitespace-nowrap">
               <button
                 type="button"
-                onClick={() => onSelectPeer(peer.id)}
+                onClick={() => onSelectPeer(groupKey)}
                 className="flex max-w-[116px] items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)] hover:text-blue-400 sm:max-w-[140px] sm:text-sm"
               >
                 <span
@@ -548,18 +552,20 @@ export function RadarStage({
               <span className="max-w-[130px] truncate font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
                 {isTransferring ? `${progress}%` : getDeviceSubtitle(peer)}
               </span>
-              <button
-                type="button"
-                onClick={() => onToggleTrust(peer)}
-                className={`mt-0.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                  isTrusted
-                    ? 'bg-emerald-500/15 text-emerald-600 hover:bg-emerald-500/25 dark:text-emerald-300'
-                    : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                <ShieldCheck className="h-2.5 w-2.5" />
-                {isTrusted ? 'Trusted' : 'Trust'}
-              </button>
+              {peer.deviceId ? (
+                <button
+                  type="button"
+                  onClick={() => onToggleTrust(peer)}
+                  className={`mt-0.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                    isTrusted
+                      ? 'bg-emerald-500/15 text-emerald-600 hover:bg-emerald-500/25 dark:text-emerald-300'
+                      : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  <ShieldCheck className="h-2.5 w-2.5" />
+                  {isTrusted ? 'Trusted' : 'Trust'}
+                </button>
+              ) : null}
             </div>
           </div>
         );

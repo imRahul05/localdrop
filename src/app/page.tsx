@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -31,9 +32,20 @@ import { VideoCallModal } from '@/components/VideoCallModal';
 import {
   detectDeviceModelHint,
   detectDeviceProfile,
+  DEVICE_NAME_STORAGE_KEY,
+  getOrCreateDeviceSecret,
   saveDeviceName,
   type LocalDeviceProfile,
 } from '@/lib/device';
+import {
+  EMPTY_ROSTER,
+  getGroupKey,
+  groupPeers,
+  isDeviceConnection,
+  resolveSelection,
+  updateRoster,
+  type Roster,
+} from '@/lib/device-groups';
 import {
   embedReconnectDelay,
   installHostBridge,
@@ -42,9 +54,10 @@ import {
 } from '@/lib/host-bridge';
 import { cleanupStaleOpfsFiles } from '@/lib/opfs';
 import {
-  buildTrustedKey,
-  loadTrustedKeys,
-  saveTrustedKeys,
+  isTrustedPeer,
+  loadTrustedDeviceIds,
+  saveTrustedDeviceIds,
+  TRUSTED_STORAGE_KEY,
 } from '@/lib/trusted';
 import {
   createVideoCallController,
@@ -63,20 +76,30 @@ type ThemeMode = 'dark' | 'light';
 
 const THEME_STORAGE_KEY = 'localdrop_theme';
 const TAB_CLIENT_ID_KEY = 'localdrop_tab_client_id';
+/** The server's close code for a socket whose tab client id was taken by a newer one. */
+const REPLACED_CLOSE_CODE = 4001;
+
+function createTabClientId(): string {
+  const created =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  try {
+    window.sessionStorage.setItem(TAB_CLIENT_ID_KEY, created);
+  } catch {
+    // Storage is blocked: the id lasts until the next registration.
+  }
+  return created;
+}
 
 function getOrCreateTabClientId(): string {
   try {
     const existing = window.sessionStorage.getItem(TAB_CLIENT_ID_KEY);
     if (existing) return existing;
-    const created =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    window.sessionStorage.setItem(TAB_CLIENT_ID_KEY, created);
-    return created;
   } catch {
-    return `tab-${Date.now()}`;
+    // Fall through to a fresh id.
   }
+  return createTabClientId();
 }
 
 const SSR_SAFE_PROFILE: LocalDeviceProfile = {
@@ -108,7 +131,9 @@ export default function HomePage() {
     useState<ConnectionStatus>('connecting');
   const [deviceProfile, setDeviceProfile] =
     useState<LocalDeviceProfile>(SSR_SAFE_PROFILE);
-  const [peers, setPeers] = useState<PeerDevice[]>([]);
+  const [roster, setRoster] = useState<Roster>(EMPTY_ROSTER);
+  /** One entry per device; `roster.connections` has one per tab. */
+  const peers = useMemo(() => groupPeers(roster), [roster]);
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const [keyError, setKeyError] = useState<string | null>(null);
   const [lanUrls, setLanUrls] = useState<string[]>([]);
@@ -129,8 +154,9 @@ export default function HomePage() {
   const [draftText, setDraftText] = useState('');
   const [stagedFiles, setStagedFiles] = useState<File[]>([]);
   const [isMultiSelect, setIsMultiSelect] = useState(false);
-  const [selectedPeerIds, setSelectedPeerIds] = useState<string[]>([]);
-  const [trustedKeys, setTrustedKeys] = useState<string[]>([]);
+  /** Group keys, not connection ids: the connection behind a device can change. */
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [trustedIds, setTrustedIds] = useState<string[]>([]);
   const [transfers, setTransfers] = useState<FileTransferItem[]>([]);
   const [sendError, setSendError] = useState<string | null>(null);
   /** Running inside Vela's hidden web view (`?embed=vela`): no visible UI, the host draws its own. */
@@ -141,8 +167,8 @@ export default function HomePage() {
   );
 
   const socketRef = useRef<WebSocket | null>(null);
-  const peersRef = useRef<PeerDevice[]>([]);
-  const trustedKeysRef = useRef<string[]>([]);
+  const rosterRef = useRef<Roster>(EMPTY_ROSTER);
+  const trustedIdsRef = useRef<string[]>([]);
   const activeKeyRef = useRef<string | null>(null);
   const profileRef = useRef<LocalDeviceProfile>(SSR_SAFE_PROFILE);
   const managerRef = useRef<PeerTransferManager | null>(null);
@@ -163,11 +189,10 @@ export default function HomePage() {
       updated.direction === 'receive' &&
       updated.status === 'waiting-accept'
     ) {
-      const senderPeer = peersRef.current.find((p) => p.id === updated.peerId);
-      if (
-        senderPeer &&
-        trustedKeysRef.current.includes(buildTrustedKey(senderPeer))
-      ) {
+      const senderPeer = rosterRef.current.connections.find(
+        (p) => p.id === updated.peerId,
+      );
+      if (senderPeer && isTrustedPeer(senderPeer, trustedIdsRef.current)) {
         window.setTimeout(() => {
           managerRef.current?.acceptIncomingTransfer(updated.transferId);
         }, 0);
@@ -196,7 +221,9 @@ export default function HomePage() {
     const manager = new PeerTransferManager({
       sendSignal: (payload) => sendWsMessage(payload),
       getPeerName: (peerId) => {
-        const match = peersRef.current.find((p) => p.id === peerId);
+        const match = rosterRef.current.connections.find(
+          (p) => p.id === peerId,
+        );
         return match ? match.name : 'Peer Device';
       },
       getPairingPassphrase: () => activeKeyRef.current,
@@ -208,7 +235,9 @@ export default function HomePage() {
       sendSignal: (payload) => sendWsMessage(payload),
       sendCallControl: (payload) => sendWsMessage(payload),
       getPeerName: (peerId) => {
-        const match = peersRef.current.find((p) => p.id === peerId);
+        const match = rosterRef.current.connections.find(
+          (p) => p.id === peerId,
+        );
         return match ? match.name : 'Peer Device';
       },
       onStateChange: (snapshot) => {
@@ -231,7 +260,8 @@ export default function HomePage() {
 
     if (embedded) {
       bridgeRef.current = installHostBridge({
-        getPeers: () => peersRef.current,
+        getPeers: () => groupPeers(rosterRef.current),
+        getConnections: () => rosterRef.current.connections,
         getManager: () => managerRef.current,
         getActiveKey: () => activeKeyRef.current,
         clearActiveKey: () => {
@@ -250,9 +280,39 @@ export default function HomePage() {
         },
       });
     }
-    const emitPeers = (): void => {
-      bridgeRef.current?.emit({ type: 'peers', peers: peersRef.current });
+    const applyConnections = (connections: PeerDevice[]): void => {
+      rosterRef.current = updateRoster(rosterRef.current, connections);
+      setRoster(rosterRef.current);
+      bridgeRef.current?.emit({
+        type: 'peers',
+        peers: groupPeers(rosterRef.current),
+      });
     };
+
+    const announceActive = (): void => {
+      if (document.visibilityState === 'visible') {
+        sendWsMessage({ type: 'active' });
+      }
+    };
+    window.addEventListener('focus', announceActive);
+    document.addEventListener('visibilitychange', announceActive);
+
+    // Another tab changed trust or the name. Nothing is written back here, so tabs cannot loop.
+    const handleStorage = (event: StorageEvent): void => {
+      if (event.key === TRUSTED_STORAGE_KEY) {
+        trustedIdsRef.current = loadTrustedDeviceIds();
+        setTrustedIds(trustedIdsRef.current);
+        return;
+      }
+      if (event.key !== DEVICE_NAME_STORAGE_KEY) return;
+      const name = event.newValue?.trim();
+      if (!name || name === profileRef.current.name) return;
+      const updated = { ...profileRef.current, name };
+      profileRef.current = updated;
+      setDeviceProfile(updated);
+      sendWsMessage({ type: 'rename', name, model: updated.model });
+    };
+    window.addEventListener('storage', handleStorage);
 
     if (!embedded && 'serviceWorker' in navigator) {
       void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
@@ -299,13 +359,15 @@ export default function HomePage() {
           window.location.hostname === 'localhost' ||
             window.location.hostname === '127.0.0.1',
         );
-        const storedTrusted = loadTrustedKeys();
-        trustedKeysRef.current = storedTrusted;
-        setTrustedKeys(storedTrusted);
+        const storedTrusted = loadTrustedDeviceIds();
+        trustedIdsRef.current = storedTrusted;
+        setTrustedIds(storedTrusted);
         ws.send(
           JSON.stringify({
             type: 'register',
             clientId: getOrCreateTabClientId(),
+            deviceSecret: getOrCreateDeviceSecret(),
+            background: document.visibilityState === 'hidden',
             name: profileRef.current.name,
             deviceKind: profileRef.current.deviceKind,
             os: profileRef.current.os,
@@ -374,32 +436,27 @@ export default function HomePage() {
             break;
           }
           case 'peers': {
-            peersRef.current = msg.peers;
-            setPeers(msg.peers);
-            emitPeers();
+            applyConnections(msg.peers);
             break;
           }
           case 'peer-joined': {
-            const exists = peersRef.current.some(
-              (item) => item.id === msg.peer.id,
+            const { connections } = rosterRef.current;
+            const exists = connections.some((item) => item.id === msg.peer.id);
+            applyConnections(
+              exists
+                ? connections.map((item) =>
+                    item.id === msg.peer.id ? msg.peer : item,
+                  )
+                : [...connections, msg.peer],
             );
-            const nextPeers = exists
-              ? peersRef.current.map((item) =>
-                  item.id === msg.peer.id ? msg.peer : item,
-                )
-              : [...peersRef.current, msg.peer];
-            peersRef.current = nextPeers;
-            setPeers(nextPeers);
-            emitPeers();
             break;
           }
           case 'peer-left': {
-            const nextPeers = peersRef.current.filter(
-              (item) => item.id !== msg.peerId,
+            applyConnections(
+              rosterRef.current.connections.filter(
+                (item) => item.id !== msg.peerId,
+              ),
             );
-            peersRef.current = nextPeers;
-            setPeers(nextPeers);
-            emitPeers();
             manager.closePeer(msg.peerId);
             callController.handlePeerLeft(msg.peerId);
             break;
@@ -420,10 +477,8 @@ export default function HomePage() {
             activeKeyRef.current = msg.key;
             setActiveKey(msg.key);
             setKeyError(null);
-            peersRef.current = msg.peers;
-            setPeers(msg.peers);
             bridgeRef.current?.emit({ type: 'key-joined', key: msg.key });
-            emitPeers();
+            applyConnections(msg.peers);
             break;
           }
           case 'key-error': {
@@ -446,10 +501,12 @@ export default function HomePage() {
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         setConnectionStatus('disconnected');
         bridgeRef.current?.emit({ type: 'connection', status: 'disconnected' });
         if (isUnmounted) return;
+        // A duplicated tab copied this tab's id: take a new one, or the two evict each other forever.
+        if (event.code === REPLACED_CLOSE_CODE) createTabClientId();
         if (!embedded) {
           reconnectTimer = window.setTimeout(connect, 2500);
           return;
@@ -473,6 +530,9 @@ export default function HomePage() {
     return () => {
       isUnmounted = true;
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('focus', announceActive);
+      document.removeEventListener('visibilitychange', announceActive);
+      window.removeEventListener('storage', handleStorage);
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
@@ -484,15 +544,14 @@ export default function HomePage() {
     };
   }, [sendWsMessage, upsertTransfer]);
 
-  const validSelectedIds = selectedPeerIds.filter((id) =>
-    peers.some((peer) => peer.id === id),
+  const effectiveSelectedIds = resolveSelection(
+    peers,
+    selectedKeys,
+    isMultiSelect,
   );
-  const effectiveSelectedIds =
-    validSelectedIds.length > 0
-      ? validSelectedIds
-      : !isMultiSelect && peers.length > 0
-        ? [peers[0].id]
-        : [];
+  /** A chosen device left. Nothing is sent until it returns or another is picked. */
+  const isSelectionGone =
+    selectedKeys.length > 0 && effectiveSelectedIds.length === 0;
 
   const hasActiveTransfer = transfers.some(
     (item) => item.status === 'transferring',
@@ -530,26 +589,27 @@ export default function HomePage() {
     sendWsMessage({ type: 'rename', name });
   }
 
-  function handleSelectPeer(peerId: string): void {
+  function handleSelectPeer(key: string): void {
     if (isMultiSelect) {
-      setSelectedPeerIds((prev) =>
-        prev.includes(peerId)
-          ? prev.filter((id) => id !== peerId)
-          : [...prev, peerId],
+      setSelectedKeys((prev) =>
+        prev.includes(key)
+          ? prev.filter((item) => item !== key)
+          : [...prev, key],
       );
       return;
     }
-    setSelectedPeerIds([peerId]);
+    setSelectedKeys([key]);
   }
 
   function handleToggleTrustPeer(peer: PeerDevice): void {
-    const key = buildTrustedKey(peer);
-    const next = trustedKeysRef.current.includes(key)
-      ? trustedKeysRef.current.filter((item) => item !== key)
-      : [...trustedKeysRef.current, key];
-    trustedKeysRef.current = next;
-    setTrustedKeys(next);
-    saveTrustedKeys(next);
+    const { deviceId } = peer;
+    if (!deviceId) return;
+    const next = trustedIdsRef.current.includes(deviceId)
+      ? trustedIdsRef.current.filter((item) => item !== deviceId)
+      : [...trustedIdsRef.current, deviceId];
+    trustedIdsRef.current = next;
+    setTrustedIds(next);
+    saveTrustedDeviceIds(next);
   }
 
   function handleAddFiles(files: File[]): void {
@@ -595,17 +655,26 @@ export default function HomePage() {
   }
 
   async function handleDropFilesOnPeer(
-    peerId: string,
+    key: string,
     files: File[],
   ): Promise<void> {
-    setSelectedPeerIds([peerId]);
-    await sendFilesToTargets([peerId], files);
+    setSelectedKeys([key]);
+    // Read the ref: unpacking a dropped folder takes a while and the device may have changed tabs.
+    const target = groupPeers(rosterRef.current).find(
+      (peer) => getGroupKey(peer) === key,
+    );
+    if (!target) {
+      setSendError('That device is no longer available.');
+      return;
+    }
+    await sendFilesToTargets([target.id], files);
   }
 
   async function handleSendText(
     event: React.FormEvent<HTMLFormElement>,
   ): Promise<void> {
     event.preventDefault();
+    if (isSelectionGone) return;
     const targetIds =
       effectiveSelectedIds.length > 0
         ? effectiveSelectedIds
@@ -676,9 +745,11 @@ export default function HomePage() {
     sendWsMessage({ type: 'leave-key' });
   }
 
-  function getActiveProgressForPeer(peerId: string): number | undefined {
+  function getActiveProgressForPeer(peer: PeerDevice): number | undefined {
     const active = transfers.find(
-      (t) => t.peerId === peerId && t.status === 'transferring',
+      (t) =>
+        t.status === 'transferring' &&
+        isDeviceConnection(roster.connections, peer, t.peerId),
     );
     return active?.progress;
   }
@@ -908,7 +979,9 @@ export default function HomePage() {
               />
               <div className="mt-3 flex items-center justify-between gap-3">
                 <span className="text-xs text-[var(--text-muted)]">
-                  {peers.length === 0
+                  {isSelectionGone
+                    ? 'Selected device left. Pick another.'
+                    : peers.length === 0
                     ? 'No devices connected yet'
                     : effectiveSelectedIds.length > 0
                       ? `Sending to ${effectiveSelectedIds.length} selected device(s)`
@@ -916,7 +989,9 @@ export default function HomePage() {
                 </span>
                 <button
                   type="submit"
-                  disabled={!draftText.trim() || peers.length === 0}
+                  disabled={
+                    !draftText.trim() || peers.length === 0 || isSelectionGone
+                  }
                   className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Send className="h-3.5 w-3.5" />
@@ -945,12 +1020,13 @@ export default function HomePage() {
           peers={peers}
           selectedPeerIds={effectiveSelectedIds}
           isMultiSelect={isMultiSelect}
-          trustedKeys={trustedKeys}
-          getTrustedKey={buildTrustedKey}
+          trustedIds={trustedIds}
           getActiveProgress={getActiveProgressForPeer}
           onSelectPeer={handleSelectPeer}
           onToggleTrust={handleToggleTrustPeer}
-          onDropFilesOnPeer={(id, files) => void handleDropFilesOnPeer(id, files)}
+          onDropFilesOnPeer={(key, files) =>
+            void handleDropFilesOnPeer(key, files)
+          }
           onRenameSelf={handleRenameSelf}
         />
 
@@ -986,7 +1062,7 @@ export default function HomePage() {
             onRemoveFile={handleRemoveFile}
             onToggleMultiSelect={() => {
               setIsMultiSelect((prev) => !prev);
-              setSelectedPeerIds([]);
+              setSelectedKeys([]);
             }}
             onSendToSelected={() => void handleSendToSelected()}
             onSendToAll={() => void handleSendToAll()}
@@ -1035,7 +1111,7 @@ export default function HomePage() {
             setPendingCallLinkKey(null);
             void callControllerRef.current?.acceptIncomingCall(
               quality,
-              peersRef.current.map((p) => p.id),
+              rosterRef.current.connections.map((p) => p.id),
             );
           }}
           onDecline={() => callControllerRef.current?.declineIncomingCall()}
@@ -1053,7 +1129,7 @@ export default function HomePage() {
           onAccept={(quality) => {
             setPendingCallLinkKey(null);
             void callControllerRef.current?.joinRoomCall(
-              peersRef.current.map((p) => p.id),
+              rosterRef.current.connections.map((p) => p.id),
               quality,
             );
           }}
@@ -1065,7 +1141,12 @@ export default function HomePage() {
       {callState && callState.phase === 'active' ? (
         <VideoCallModal
           call={callState}
-          availablePeers={peers}
+          availablePeers={peers.filter(
+            (peer) =>
+              !callState.participants.some((part) =>
+                isDeviceConnection(roster.connections, peer, part.peerId),
+              ),
+          )}
           activeKey={activeKey}
           onRingPeer={(peerId) => callControllerRef.current?.ringPeer(peerId)}
           onRemoveParticipant={(peerId) =>
