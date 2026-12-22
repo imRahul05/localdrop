@@ -15,6 +15,7 @@ import type {
 
 let server: ChildProcess;
 let url = '';
+let serverErrors = '';
 const sockets: WebSocket[] = [];
 
 async function freePort(): Promise<number> {
@@ -37,7 +38,11 @@ before(async () => {
       HOST: '127.0.0.1',
       NEXT_TELEMETRY_DISABLED: '1',
     },
-    stdio: ['ignore', 'pipe', 'inherit'],
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  server.stderr?.on('data', (chunk: Buffer) => {
+    serverErrors += chunk.toString();
+    process.stderr.write(chunk);
   });
   await new Promise<void>((resolve, reject) => {
     server.once('exit', (code) => reject(new Error(`server exited: ${code}`)));
@@ -536,4 +541,107 @@ test('active promotes across linked browsers', async () => {
   vela.send({ type: 'active' });
   await settle();
   assert.ok(seq(viewer, 'vela') > seq(viewer, 'chrome'));
+});
+
+const malformed = {
+  type: 'register',
+  name: ['x'],
+  deviceKind: { a: 1 },
+  os: ['o'],
+  browser: ['b'],
+};
+
+test('a malformed register is ignored whole, and the connection stays usable', async () => {
+  await reset();
+  const viewer = await register('viewer', { secret: newSecret() });
+  const broken = await open();
+  broken.socket.send(JSON.stringify(malformed));
+  broken.socket.send(JSON.stringify({ type: 'register' }));
+  await settle();
+  assert.deepEqual(of(viewer, 'peer-joined'), []);
+  assert.deepEqual(broken.messages, []);
+  const late = await register('late', { secret: newSecret() });
+  assert.deepEqual(names(late), ['viewer']);
+
+  broken.send({
+    type: 'register',
+    name: 'fixed',
+    deviceKind: 'desktop',
+    os: 'macOS',
+    browser: 'Chrome',
+  });
+  await settle();
+  assert.deepEqual(names(viewer), ['fixed', 'late']);
+  assert.equal(of(broken, 'registered').length, 1);
+});
+
+const closeCode = async (client: TestClient): Promise<unknown> => {
+  const [code] = await once(client.socket, 'close', {
+    signal: AbortSignal.timeout(5_000),
+  });
+  return code;
+};
+
+test('a bad or oversized frame closes only its sender', async () => {
+  await reset();
+  const viewer = await register('viewer', { secret: newSecret() });
+  const invalid = await register('invalid', { secret: newSecret() });
+  const huge = await register('huge', { secret: newSecret() });
+  const other = await register('other', { secret: newSecret() });
+
+  const invalidClosed = closeCode(invalid);
+  invalid.socket.send(Buffer.from([0xff]), { binary: false });
+  assert.equal(await invalidClosed, 1007);
+
+  const hugeClosed = closeCode(huge);
+  huge.socket.send('x'.repeat(256 * 1024 + 1));
+  assert.equal(await hugeClosed, 1009);
+
+  await settle();
+  assert.deepEqual(names(viewer), ['other']);
+  other.send({ type: 'rename', name: 'still here' });
+  await settle();
+  assert.deepEqual(names(viewer), ['still here']);
+  assert.doesNotMatch(serverErrors, /uncaughtException|Invalid|Max payload/i);
+});
+
+test('offers, answers, candidates and call control are relayed unchanged', async () => {
+  await reset();
+  const caller = await register('caller', { secret: newSecret() });
+  const callee = await register('callee', { secret: newSecret() });
+  const targetId = caller.peers()[0].id;
+  const fromId = callee.peers()[0].id;
+  // Larger than any real SDP, to show the frame limit leaves room.
+  const sdp = `v=0\r\n${'a=candidate:1 1 udp 1 192.168.1.2 5 typ host\r\n'.repeat(2000)}`;
+  const candidate = {
+    candidate: '',
+    sdpMid: null,
+    sdpMLineIndex: null,
+    usernameFragment: null,
+  };
+  const sent: Extract<ClientMessage, { type: 'signal' | 'call-control' }>[] = [
+    { type: 'signal', targetId, signalKind: 'offer', sdp },
+    { type: 'signal', targetId, signalKind: 'answer', channel: 'call', sdp },
+    { type: 'signal', targetId, signalKind: 'ice', candidate },
+    { type: 'call-control', targetId, action: 'call-ring', mode: 'video' },
+    {
+      type: 'call-control',
+      targetId,
+      action: 'call-decline',
+      reason: 'declined',
+    },
+  ];
+  const count = callee.messages.length;
+  for (const message of sent) {
+    caller.socket.send(JSON.stringify({ ...message, extra: 'dropped' }));
+  }
+  await settle();
+  assert.deepEqual(
+    callee.messages.slice(count),
+    sent.map((message) => {
+      const relayed: Record<string, unknown> = { ...message, fromId };
+      delete relayed.targetId;
+      return relayed;
+    }),
+  );
 });
