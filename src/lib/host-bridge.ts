@@ -42,7 +42,7 @@ interface HostCommandApi {
 export interface HostBridgeDeps {
   /** One entry per device: what the host is shown. */
   getPeers: () => PeerDevice[];
-  /** Every connection, so ids the host was given earlier keep working. */
+  /** Every connection: the host may still hold one that no longer represents its device. */
   getConnections: () => PeerDevice[];
   getManager: () => PeerTransferManager | null;
   getActiveKey: () => string | null;
@@ -143,8 +143,6 @@ export function installHostBridge(deps: HostBridgeDeps): HostBridge | null {
   const win = window as WindowWithWebKit;
   const lastProgressAt = new Map<string, number>();
   const savedTransfers = new Set<string>();
-  /** Connection id -> device id, for every peer the host has been told about. */
-  const deviceOfPeer = new Map<string, string>();
   let disposed = false;
 
   function post(message: Record<string, unknown>): unknown {
@@ -156,15 +154,7 @@ export function installHostBridge(deps: HostBridgeDeps): HostBridge | null {
     }
   }
 
-  function listPeers(peers: PeerDevice[]): PeerDevice[] {
-    for (const peer of peers) {
-      if (peer.deviceId) deviceOfPeer.set(peer.id, peer.deviceId);
-    }
-    return peers;
-  }
-
   function emit(event: HostEvent): void {
-    if (event.type === 'peers') listPeers(event.peers);
     post({ ...event });
   }
 
@@ -203,16 +193,10 @@ export function installHostBridge(deps: HostBridgeDeps): HostBridge | null {
     }
   }
 
-  /** A connection that closed resolves to the same device's current one, never to another device. */
+  /** Never rerouted: the host tracks its batch by the id it sent to. */
   function validPeerIds(raw: unknown): string[] {
     const connected = new Set(deps.getConnections().map((peer) => peer.id));
-    const ids = strings(raw).flatMap((id) => {
-      if (connected.has(id)) return [id];
-      const deviceId = deviceOfPeer.get(id);
-      if (!deviceId) return [];
-      return deps.getPeers().find((peer) => peer.deviceId === deviceId)?.id ?? [];
-    });
-    return Array.from(new Set(ids));
+    return Array.from(new Set(strings(raw).filter((id) => connected.has(id))));
   }
 
   async function sendFiles(peerIds: string[], files: File[], requestId: string): Promise<void> {
@@ -351,7 +335,7 @@ export function installHostBridge(deps: HostBridgeDeps): HostBridge | null {
         return {
           name: deps.getDeviceName(),
           key: deps.getActiveKey(),
-          peers: listPeers(deps.getPeers()),
+          peers: deps.getPeers(),
         };
       default:
         throw new Error(`Unknown command: ${name}`);
