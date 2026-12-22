@@ -15,6 +15,7 @@ import type {
   IceCandidatePayload,
   SignalChannel,
   SignalKind,
+  UsageMetricEvent,
 } from '../types/signaling';
 
 type Fields = Record<string, unknown>;
@@ -70,6 +71,9 @@ const isDeclineReason = oneOf<CallDeclineReason>({
   declined: true,
   busy: true,
   full: true,
+});
+const isMetricEvent = oneOf<UsageMetricEvent>({
+  'transfer-completed': true,
 });
 
 function parseCandidate(value: unknown): IceCandidatePayload | null {
@@ -181,6 +185,8 @@ const PARSERS: Parsers = {
       reason: reason ?? undefined,
     };
   },
+  metric: ({ event }) =>
+    isMetricEvent(event) ? { type: 'metric', event } : null,
 };
 
 const isMessageType = (value: unknown): value is ClientMessage['type'] =>

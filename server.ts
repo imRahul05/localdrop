@@ -7,6 +7,7 @@ import { parseClientMessage } from './src/lib/client-message';
 import { normalizeCode } from './src/lib/link-code';
 import { createLinkRegistry, type LinkSession } from './src/lib/link-registry';
 import { resolveIceServers } from './src/lib/turn-adapter';
+import { createUsageStatsCollector } from './src/lib/usage-stats';
 import { DEVICE_SECRET_PATTERN } from './src/types/signaling';
 import type {
   DeviceKind,
@@ -58,6 +59,16 @@ const clients = new Map<string, ConnectedClient>();
 const keyRooms = new Map<string, KeyRoom>();
 /** Wrong link codes per network group: a new connection must not reset the limit. */
 const failedLinkAttempts = new Map<string, number[]>();
+const usageStats = createUsageStatsCollector();
+
+function countLiveDevices(): number {
+  const unique = new Set<string>();
+  for (const client of clients.values()) {
+    if (client.activeSeq === 0) continue;
+    unique.add(client.deviceId ?? client.clientKey ?? client.id);
+  }
+  return unique.size;
+}
 const links = createLinkRegistry({
   ttlMs: LINK_TTL_MS,
   generateCode: generateUniqueCode,
@@ -515,6 +526,11 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         peers: getVisiblePeersFor(client),
       });
       notifyPeerUpdated(client);
+      usageStats.recordDeviceSeen(
+        client.deviceId ?? client.clientKey ?? client.id,
+        client.os,
+        countLiveDevices(),
+      );
       break;
     }
 
@@ -546,6 +562,11 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
       if (isLatest) return;
       client.activeSeq = ++activeSeqCounter;
       notifyPeerUpdated(client);
+      usageStats.recordDeviceSeen(
+        client.deviceId ?? client.clientKey ?? client.id,
+        client.os,
+        countLiveDevices(),
+      );
       break;
     }
 
@@ -569,6 +590,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         type: 'peers',
         peers: getVisiblePeersFor(client),
       });
+      usageStats.recordKeyCreated();
       break;
     }
 
@@ -622,6 +644,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         type: 'peers',
         peers: getVisiblePeersFor(client),
       });
+      usageStats.recordKeyCreated();
       break;
     }
 
@@ -676,6 +699,9 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
     case 'call-control': {
       const target = clients.get(msg.targetId);
       if (!target || !canSignalPeer(client, target)) return;
+      if (msg.action === 'call-ring' || msg.action === 'call-join') {
+        usageStats.recordCallStarted();
+      }
       sendJson(target.socket, {
         type: 'call-control',
         fromId: client.id,
@@ -683,6 +709,13 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         mode: msg.mode,
         reason: msg.reason,
       });
+      break;
+    }
+
+    case 'metric': {
+      if (msg.event === 'transfer-completed') {
+        usageStats.recordTransferCompleted();
+      }
       break;
     }
   }
@@ -697,7 +730,13 @@ async function bootstrap(): Promise<void> {
   const server = createServer((req, res) => {
     if (req.url === '/healthz') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 'ok', clients: clients.size }));
+      res.end(
+        JSON.stringify({
+          status: 'ok',
+          clients: clients.size,
+          devices: countLiveDevices(),
+        }),
+      );
       return;
     }
     void handle(req, res);
@@ -752,6 +791,7 @@ async function bootstrap(): Promise<void> {
       dropLink(client, 'left');
       clients.delete(id);
       notifyPeerLeftLan(id, group);
+      usageStats.recordLiveCount(countLiveDevices());
     });
   });
 
@@ -808,6 +848,7 @@ async function bootstrap(): Promise<void> {
     clearInterval(heartbeatTimer);
     clearInterval(expiryTimer);
     links.clear();
+    void usageStats.stop();
     for (const client of clients.values()) {
       client.socket.close(1001, 'Server restarting');
     }
