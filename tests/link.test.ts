@@ -2,9 +2,13 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { beforeEach, test } from 'node:test';
 import {
+  adoptDeviceIdentity,
   DEVICE_LINKED_KEY,
+  DEVICE_NAME_STORAGE_KEY,
   DEVICE_SECRET_KEY,
   getOrCreateDeviceSecret,
+  markDeviceLinked,
+  resetDeviceIdentity,
 } from '../src/lib/device';
 import { buildLinkUrl, normalizeCode, parseLinkHash } from '../src/lib/link-code';
 import {
@@ -153,6 +157,46 @@ test('blocked storage is reported and nothing is sent', () => {
   link.confirmJoin();
   assert.deepEqual(sent, []);
   assert.match(state.snapshot?.error ?? '', /storage/);
+});
+
+const savedName = () => values.get(DEVICE_NAME_STORAGE_KEY);
+
+test('unlink gives a joiner its own name back and forgets it', () => {
+  values.set(DEVICE_NAME_STORAGE_KEY, 'Mine');
+  adoptDeviceIdentity(otherSecret(), 'Host');
+  assert.equal(savedName(), 'Host');
+  resetDeviceIdentity();
+  assert.equal(savedName(), 'Mine');
+
+  // Nothing stale is left to restore over a later rename.
+  values.set(DEVICE_NAME_STORAGE_KEY, 'Renamed');
+  markDeviceLinked();
+  resetDeviceIdentity();
+  assert.equal(savedName(), 'Renamed');
+});
+
+test('a joiner that had no saved name goes back to having none', () => {
+  adoptDeviceIdentity(otherSecret(), 'Host');
+  resetDeviceIdentity();
+  assert.equal(savedName(), undefined);
+});
+
+test('linking twice still restores the name from before the first link', () => {
+  for (const own of ['Mine', undefined]) {
+    values.clear();
+    if (own) values.set(DEVICE_NAME_STORAGE_KEY, own);
+    adoptDeviceIdentity(otherSecret(), 'First Host');
+    adoptDeviceIdentity(otherSecret(), 'Second Host');
+    resetDeviceIdentity();
+    assert.equal(savedName(), own);
+  }
+});
+
+test('a browser that only hosted keeps its name', () => {
+  values.set(DEVICE_NAME_STORAGE_KEY, 'Host');
+  markDeviceLinked();
+  resetDeviceIdentity();
+  assert.equal(savedName(), 'Host');
 });
 
 test('unlink makes a new secret, and host events never carry one', () => {

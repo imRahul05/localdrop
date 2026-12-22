@@ -354,8 +354,8 @@ export default function HomePage() {
       } else if (event.key === DEVICE_LINKED_KEY) {
         linkController.refresh();
       } else if (event.key === DEVICE_NAME_STORAGE_KEY) {
-        const name = event.newValue?.trim();
-        if (name) showName(name);
+        // Removed by an unlink: the profile falls back to this browser's codename.
+        showName(detectDeviceProfile().name);
       }
     };
     window.addEventListener('storage', handleStorage);
@@ -581,6 +581,8 @@ export default function HomePage() {
             break;
           }
           case 'device-renamed': {
+            // Unlinked but still busy under the old identity: that name is no longer ours.
+            if (getOrCreateDeviceSecret() !== registeredSecret) break;
             try {
               saveDeviceName(msg.name);
             } catch {
@@ -619,8 +621,11 @@ export default function HomePage() {
 
     // Linking or unlinking (here or in another tab) changed the secret: register under it now.
     syncIdentityRef.current = (): void => {
-      if (isUnmounted || isBusyRef.current || registeredSecret === null) return;
+      if (isUnmounted || registeredSecret === null) return;
       if (getOrCreateDeviceSecret() === registeredSecret) return;
+      // Shown at once, even if registering again has to wait.
+      showName(detectDeviceProfile().name);
+      if (isBusyRef.current) return;
       const previous = socketRef.current;
       // Disconnected: the pending reconnect reads the new secret.
       if (previous?.readyState !== WebSocket.OPEN) return;
@@ -635,8 +640,6 @@ export default function HomePage() {
         bridgeRef.current?.emit({ type: 'key-left' });
       }
       applyConnections([]);
-      const savedName = window.localStorage.getItem(DEVICE_NAME_STORAGE_KEY);
-      if (savedName?.trim()) showName(savedName.trim());
       connect();
     };
 
