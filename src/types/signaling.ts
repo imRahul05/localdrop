@@ -27,7 +27,10 @@ export interface PeerDevice {
   scope: RoomScope;
   /** Shared by every connection (tab) of one browser; absent for clients that send no device secret. */
   deviceId?: string;
-  /** Higher means this connection registered or was focused more recently. */
+  /**
+   * Higher means this connection registered or was focused more recently. Negative for one that
+   * registered while hidden and has not overtaken a sibling since: it ranks below all others.
+   */
   activeSeq?: number;
 }
 
@@ -46,6 +49,8 @@ export interface RegisterPayload {
   clientId?: string;
   /** Only ever sent to the server, which derives `deviceId` from it. */
   deviceSecret?: string;
+  /** The page was hidden while registering, so it must not take over from a tab in use. */
+  background?: boolean;
   name: string;
   deviceKind: DeviceKind;
   os: string;

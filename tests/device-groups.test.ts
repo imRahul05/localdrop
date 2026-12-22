@@ -53,6 +53,17 @@ test('the highest activeSeq wins', () => {
   assert.deepEqual(ids(roster({ ...a1, activeSeq: 9 }, a2)), ['a1']);
 });
 
+test('a background (negative) connection ranks below the others', () => {
+  const hidden = peer('h1', { deviceId: 'A', activeSeq: -1 });
+  const later = peer('h2', { deviceId: 'A', activeSeq: -2 });
+  assert.deepEqual(ids(roster(hidden, a1)), ['a1']);
+  assert.deepEqual(ids(roster(later, hidden)), ['h1']);
+  assert.deepEqual(ids(roster(later)), ['h2']);
+  assert.deepEqual(resolveSelection(groupPeers(roster(later)), [], false), [
+    'h2',
+  ]);
+});
+
 test('a card keeps its place when its first tab leaves or the order changes', () => {
   let current = roster(a1, b, a2);
   current = updateRoster(current, [b, a2]);

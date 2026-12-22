@@ -16,7 +16,7 @@ interface ConnectedClient {
   id: string;
   clientKey: string | null;
   deviceId: string | null;
-  /** 0 until the client has registered. */
+  /** 0 until the client has registered; negative if it registered in the background. */
   activeSeq: number;
   socket: WebSocket;
   lanGroup: string;
@@ -49,6 +49,8 @@ const REPLACED_TERMINATE_MS = 5_000;
 const clients = new Map<string, ConnectedClient>();
 const keyRooms = new Map<string, KeyRoom>();
 let activeSeqCounter = 0;
+/** Counts down, so each background registration ranks below everything before it. */
+let backgroundSeqCounter = 0;
 
 const IGNORED_IFACE_PREFIXES = [
   'utun',
@@ -339,7 +341,8 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
       }
 
       client.deviceId = deriveDeviceId(msg.deviceSecret);
-      client.activeSeq = ++activeSeqCounter;
+      client.activeSeq =
+        msg.background === true ? --backgroundSeqCounter : ++activeSeqCounter;
       client.name = msg.name.slice(0, 40) || 'Unnamed Device';
       client.deviceKind = msg.deviceKind;
       client.os = msg.os.slice(0, 24);

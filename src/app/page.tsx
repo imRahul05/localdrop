@@ -367,6 +367,7 @@ export default function HomePage() {
             type: 'register',
             clientId: getOrCreateTabClientId(),
             deviceSecret: getOrCreateDeviceSecret(),
+            background: document.visibilityState === 'hidden',
             name: profileRef.current.name,
             deviceKind: profileRef.current.deviceKind,
             os: profileRef.current.os,

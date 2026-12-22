@@ -42,7 +42,7 @@ flowchart TB
 
 - **Connection id:** every tab has its own, and it stays the address for signaling, transfers and calls.
 - **Device id:** each browser keeps a random 32-byte secret in `localStorage` and sends it when it registers. The server derives `deviceId` from its SHA-256 hash and passes on only that id; it does not keep or log the secret. Clients that send none are treated as one device per tab.
-- **One card per device:** tabs of one device never see each other. Others show one card for them, addressed to the tab holding the pairing key, otherwise the one registered or focused last. A selected device that leaves is never swapped for another.
+- **One card per device:** tabs of one device never see each other. Others show one card for them, addressed to the tab holding the pairing key, otherwise the one registered or focused last (a tab that registered while hidden ranks below the others until you focus it). A selected device that leaves is never swapped for another.
 - **Trusted devices** are stored by `deviceId` and auto-accept files. Over plain `http` on a LAN the secret crosses the network unencrypted, so someone who can capture that traffic could copy it; use HTTPS where that matters.
 - **Testing locally:** use a second browser or a private window, since two tabs of one browser do not see each other. Browsers are not linked to each other.
 

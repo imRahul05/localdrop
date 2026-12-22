@@ -100,13 +100,19 @@ const settle = () => sleep(250);
 
 async function register(
   name: string,
-  options: { secret?: string; clientId?: string; ip?: string } = {},
+  options: {
+    secret?: string;
+    clientId?: string;
+    ip?: string;
+    background?: boolean;
+  } = {},
 ): Promise<TestClient> {
   const client = await open(options.ip);
   client.send({
     type: 'register',
     clientId: options.clientId,
     deviceSecret: options.secret,
+    background: options.background,
     name,
     deviceKind: 'desktop',
     os: 'macOS',
@@ -202,6 +208,59 @@ test('active reaches LAN and key-room viewers, only when something changes', asy
   assert.equal(remote.messages.length, remoteCount + 1);
   assert.equal(seen(remote, 'tab1').scope, 'key');
   assert.ok((seen(remote, 'tab1').activeSeq ?? 0) > before);
+});
+
+const seq = (viewer: TestClient, name: string): number => {
+  const found = viewer.peers().find((p) => p.name === name);
+  assert.ok(found, `${name} is not visible`);
+  return found.activeSeq ?? 0;
+};
+
+test('a background registration does not outrank the tab in use', async () => {
+  await reset();
+  const viewer = await register('viewer');
+  const secret = newSecret();
+  await register('front', { secret });
+  await register('hidden', { secret, background: true });
+  await register('hidden-later', { secret, background: true });
+  await register('elsewhere', { secret: newSecret() });
+
+  assert.ok(seq(viewer, 'hidden') < 0);
+  assert.ok(seq(viewer, 'front') > seq(viewer, 'hidden'));
+  assert.ok(seq(viewer, 'hidden') > seq(viewer, 'hidden-later'));
+
+  await register('front-later', { secret });
+  assert.ok(seq(viewer, 'front-later') > seq(viewer, 'front'));
+});
+
+test('a background connection is promoted by active', async () => {
+  await reset();
+  const viewer = await register('viewer');
+  const secret = newSecret();
+  await register('front', { secret });
+  const hidden = await register('hidden', { secret, background: true });
+
+  const count = viewer.messages.length;
+  hidden.send({ type: 'active' });
+  await settle();
+  assert.equal(viewer.messages.length, count + 1);
+  assert.ok(seq(viewer, 'hidden') > seq(viewer, 'front'));
+});
+
+test('a lone background connection is listed and outranks later hidden tabs', async () => {
+  await reset();
+  const viewer = await register('viewer');
+  const secret = newSecret();
+  const lone = await register('lone', { secret, background: true });
+  assert.deepEqual(names(viewer), ['lone']);
+
+  const count = viewer.messages.length;
+  lone.send({ type: 'active' }); // nothing to overtake
+  await settle();
+  assert.equal(viewer.messages.length, count);
+
+  await register('hidden-later', { secret, background: true });
+  assert.ok(seq(viewer, 'lone') > seq(viewer, 'hidden-later'));
 });
 
 test('a reused client id closes the older socket with 4001', async () => {
