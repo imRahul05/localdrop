@@ -38,6 +38,8 @@ flowchart TB
    - Clicking **Remote Key -> Generate pairing key** creates an in-memory 6-digit code (`XXX-XXX`) with a 30-minute TTL.
    - Sharing the code, QR code, or `/?key=XXX-XXX` link pairs both devices into the same room so they can exchange WebRTC offers/answers.
 
+Every message on `/ws` is validated (`src/lib/client-message.ts`) before it is used or relayed: a wrong type or unknown value is ignored, unknown fields are dropped, and frames are limited to 256 KiB.
+
 ### Devices, tabs and identity
 
 - **Connection id:** every tab has its own, and it stays the address for signaling, transfers and calls.

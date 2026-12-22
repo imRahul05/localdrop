@@ -3,12 +3,12 @@ import { networkInterfaces } from 'node:os';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import next from 'next';
 import { WebSocket, WebSocketServer } from 'ws';
+import { parseClientMessage } from './src/lib/client-message';
 import { normalizeCode } from './src/lib/link-code';
 import { createLinkRegistry, type LinkSession } from './src/lib/link-registry';
 import { resolveIceServers } from './src/lib/turn-adapter';
 import { DEVICE_SECRET_PATTERN } from './src/types/signaling';
 import type {
-  ClientMessage,
   DeviceKind,
   LinkEndReason,
   PeerDevice,
@@ -49,6 +49,8 @@ const MAX_KEY_FAILS_PER_MIN = 5;
 const REPLACED_CLOSE_CODE = 4001;
 const REPLACED_TERMINATE_MS = 5_000;
 const LINK_TTL_MS = 5 * 60 * 1000;
+/** Signaling is small: an SDP for video with every candidate is tens of KB. `ws` allows 100 MiB. */
+const MAX_MESSAGE_BYTES = 256 * 1024;
 
 const clients = new Map<string, ConnectedClient>();
 const keyRooms = new Map<string, KeyRoom>();
@@ -148,8 +150,8 @@ function sendJson(socket: WebSocket, message: ServerMessage): void {
   }
 }
 
-function deriveDeviceId(secret: unknown): string | null {
-  if (typeof secret !== 'string' || !DEVICE_SECRET_PATTERN.test(secret)) {
+function deriveDeviceId(secret: string | undefined): string | null {
+  if (!secret || !DEVICE_SECRET_PATTERN.test(secret)) {
     return null;
   }
   return createHash('sha256')
@@ -397,7 +399,7 @@ function joinLink(client: ConnectedClient, rawCode: unknown): void {
 /** The hosted session with this pending request, or null after telling the client. */
 function findOwnRequest(
   client: ConnectedClient,
-  requestId: unknown,
+  requestId: string,
 ): LinkSession | null {
   const session = links.findByMember(client.id);
   if (session?.hostId === client.id && session.request?.id === requestId) {
@@ -410,7 +412,7 @@ function findOwnRequest(
 /** The secret is passed straight from this message to the joiner: never stored or logged. */
 function approveLink(
   client: ConnectedClient,
-  requestId: unknown,
+  requestId: string,
   deviceSecret: string,
 ): void {
   const session = findOwnRequest(client, requestId);
@@ -453,28 +455,13 @@ function closeReplacedSocket(socket: WebSocket): void {
   socket.once('close', () => clearTimeout(timer));
 }
 
-function parseClientMessage(raw: string): ClientMessage | null {
-  try {
-    const parsed = JSON.parse(raw) as ClientMessage;
-    if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
 function handleClientMessage(client: ConnectedClient, raw: string): void {
   const msg = parseClientMessage(raw);
   if (!msg) return;
 
   switch (msg.type) {
     case 'register': {
-      const incomingKey =
-        typeof msg.clientId === 'string' && msg.clientId.trim().length > 0
-          ? msg.clientId.trim().slice(0, 64)
-          : null;
+      const incomingKey = msg.clientId?.trim().slice(0, 64) || null;
 
       if (incomingKey) {
         client.clientKey = incomingKey;
@@ -499,8 +486,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
       client.deviceKind = msg.deviceKind;
       client.os = msg.os.slice(0, 24);
       client.browser = msg.browser.slice(0, 24);
-      client.model =
-        typeof msg.model === 'string' ? msg.model.trim().slice(0, 32) : '';
+      client.model = msg.model?.trim().slice(0, 32) ?? '';
       // A linked browser may have missed a rename while it was closed.
       const sibling = msg.linked === true ? siblingsOf(client)[0] : undefined;
       if (sibling && sibling.name !== client.name) {
@@ -524,11 +510,10 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
     }
 
     case 'rename': {
-      const name = typeof msg.name === 'string' ? msg.name.slice(0, 40) : '';
+      const name = msg.name?.slice(0, 40) ?? '';
       if (name) client.name = name;
-      if (typeof msg.model === 'string' && msg.model.trim().length > 0) {
-        client.model = msg.model.trim().slice(0, 32);
-      }
+      const model = msg.model?.trim().slice(0, 32);
+      if (model) client.model = model;
       notifyPeerUpdated(client);
       if (!name) break;
       // One card per device, so every connection of it carries the same name.
@@ -708,7 +693,10 @@ async function bootstrap(): Promise<void> {
     void handle(req, res);
   });
 
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_MESSAGE_BYTES,
+  });
 
   wss.on('connection', (socket: WebSocket, req: IncomingMessage) => {
     const id = randomUUID();
@@ -732,6 +720,10 @@ async function bootstrap(): Promise<void> {
     };
 
     clients.set(id, client);
+
+    // A bad or oversized frame: `ws` is already closing this socket, and without a listener the
+    // error would be an uncaughtException. Not logged, so a peer cannot write to the server log.
+    socket.on('error', () => undefined);
 
     socket.on('pong', () => {
       client.isAlive = true;
