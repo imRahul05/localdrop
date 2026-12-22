@@ -44,7 +44,24 @@ flowchart TB
 - **Device id:** each browser keeps a random 32-byte secret in `localStorage` and sends it when it registers. The server derives `deviceId` from its SHA-256 hash and passes on only that id; it does not keep or log the secret. Clients that send none are treated as one device per tab.
 - **One card per device:** tabs of one device never see each other. Others show one card for them, addressed to the tab holding the pairing key, otherwise the one registered or focused last (a tab that registered while hidden ranks below the others until you focus it). A selected device that leaves is never swapped for another.
 - **Trusted devices** are stored by `deviceId` and auto-accept files. Over plain `http` on a LAN the secret crosses the network unencrypted, so someone who can capture that traffic could copy it; use HTTPS where that matters.
-- **Testing locally:** use a second browser or a private window, since two tabs of one browser do not see each other. Browsers are not linked to each other.
+- **Testing locally:** use a second browser or a private window, since two tabs of one browser do not see each other.
+
+### Linking browsers
+
+Browsers keep separate storage, so Chrome and Safari on one computer are two devices until linked. Linking copies one browser's secret to the other.
+
+1. The **host** (it keeps its identity) asks for a 6-digit code: one use, 5 minutes, held in memory. The invite link is `/#link=123-456`; the fragment is not sent in HTTP requests.
+2. The **joiner** enters the code or opens the link, and must confirm. The server requires the same network group, operating system and device kind, because linked browsers are hidden from each other. Wrong codes are limited per connection and per network group.
+3. Both screens show the same two-digit number. When the host approves, the server checks that the secret it sends matches the host's own `deviceId`, passes it to the joiner and forgets it. It is never stored or logged.
+4. The joiner saves the secret and registers again, waiting first for any transfer or call to finish. Its other tabs follow. A rename in one linked browser is passed to the others.
+
+Limits:
+
+- A linked browser holds the same secret and nothing can revoke it. To cut off a lost or unwanted browser, **unlink the ones you keep**; they get new identities, and devices that trusted the old one must remove that trust, or it stays valid for the lost browser.
+- A private window or cleared site data loses the link.
+- The `http` LAN address and the `https` site are separate storage, so each is linked on its own.
+- Over plain `http` the secret crosses the network unencrypted.
+- A VPN or iCloud Private Relay that puts the two browsers on different public addresses prevents linking. These checks rely on what the browsers report, so approve only a request you started.
 
 ## 3. File Transfer & Security
 

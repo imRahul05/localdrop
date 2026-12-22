@@ -17,6 +17,7 @@ Private, zero-tracking peer-to-peer file sharing for iPhone, Android, tablets, a
 
 - **Same Wi-Fi Auto-Discovery:** Devices on the same network appear on the radar automatically—no accounts or app installs.
 - **One Card Per Device:** Several tabs of one browser show up as a single device, on whichever tab you used last.
+- **Link Browsers:** Chrome and Safari on one computer or phone can be linked with a one-time code, so they show as one device.
 - **Trusted Devices:** Trust a device to auto-accept its files. Trust follows a secret kept in that browser, not its name, so it cannot be copied by renaming.
 - **Cross-Network Pairing Key:** Generate a 6-digit code (`XXX-XXX`), QR code, or invite link to connect devices on separate networks.
 - **Zero Server Storage:** Files stream directly device-to-device via WebRTC `RTCDataChannel`. The server only handles lightweight WebSocket signaling.
@@ -43,7 +44,7 @@ npm run dev
 
 Open `http://localhost:3000` on your laptop, click **Phone QR**, and scan the QR code from any phone or tablet on the same Wi-Fi.
 
-To try it on one computer, open a second **browser** or a private window: two tabs of the same browser count as one device and do not see each other.
+To try it on one computer, open a second **browser** or a private window: two tabs of the same browser count as one device and do not see each other. So do two browsers once you link them.
 
 ### Production Build
 

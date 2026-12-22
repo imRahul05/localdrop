@@ -12,6 +12,7 @@
  * hidden file input below may be clicked from it).
  */
 
+import type { LinkController, LinkHostEvent } from '@/lib/link-controller';
 import type { FileTransferItem, PeerTransferManager } from '@/lib/webrtc';
 import type { ClientMessage, PeerDevice } from '@/types/signaling';
 
@@ -51,6 +52,8 @@ export interface HostBridgeDeps {
   sendWs: (msg: ClientMessage) => void;
   rename: (name: string) => void;
   getDeviceName: () => string;
+  getLinkController: () => LinkController | null;
+  isLinked: () => boolean;
 }
 
 export interface HostBridge {
@@ -61,7 +64,8 @@ export interface HostBridge {
 }
 
 export type HostEvent =
-  | { type: 'ready'; name: string }
+  | { type: 'ready'; name: string; linked: boolean }
+  | LinkHostEvent
   | { type: 'connection'; status: 'connected' | 'disconnected' }
   | { type: 'peers'; peers: PeerDevice[] }
   | { type: 'key-created'; key: string; expiresAt: number; link: string }
@@ -331,10 +335,28 @@ export function installHostBridge(deps: HostBridgeDeps): HostBridge | null {
         if (next) deps.rename(next);
         return deps.getDeviceName();
       }
+      case 'createLink':
+        deps.getLinkController()?.createLink();
+        return true;
+      case 'approveLink':
+        deps.getLinkController()?.approve(requestId);
+        return true;
+      case 'declineLink':
+        deps.getLinkController()?.decline(requestId);
+        return true;
+      case 'cancelLink':
+        deps.getLinkController()?.cancel();
+        return true;
+      case 'unlink':
+        return deps.getLinkController()?.unlink() ?? false;
+      case 'active':
+        deps.sendWs({ type: 'active' });
+        return true;
       case 'state':
         return {
           name: deps.getDeviceName(),
           key: deps.getActiveKey(),
+          linked: deps.isLinked(),
           peers: deps.getPeers(),
         };
       default:
