@@ -3,11 +3,14 @@ import { networkInterfaces } from 'node:os';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import next from 'next';
 import { WebSocket, WebSocketServer } from 'ws';
+import { normalizeCode } from './src/lib/link-code';
+import { createLinkRegistry, type LinkSession } from './src/lib/link-registry';
 import { resolveIceServers } from './src/lib/turn-adapter';
 import { DEVICE_SECRET_PATTERN } from './src/types/signaling';
 import type {
   ClientMessage,
   DeviceKind,
+  LinkEndReason,
   PeerDevice,
   ServerMessage,
 } from './src/types/signaling';
@@ -45,9 +48,17 @@ const KEY_RATE_WINDOW_MS = 60_000;
 const MAX_KEY_FAILS_PER_MIN = 5;
 const REPLACED_CLOSE_CODE = 4001;
 const REPLACED_TERMINATE_MS = 5_000;
+const LINK_TTL_MS = 5 * 60 * 1000;
 
 const clients = new Map<string, ConnectedClient>();
 const keyRooms = new Map<string, KeyRoom>();
+/** Wrong link codes per network group: a new connection must not reset the limit. */
+const failedLinkAttempts = new Map<string, number[]>();
+const links = createLinkRegistry({
+  ttlMs: LINK_TTL_MS,
+  generateCode: generateUniqueCode,
+  onExpire: (session) => notifyLinkEnded(session, 'expired'),
+});
 let activeSeqCounter = 0;
 /** Counts down, so each background registration ranks below everything before it. */
 let backgroundSeqCounter = 0;
@@ -247,17 +258,11 @@ function broadcastPeersToRoom(roomCode: string): void {
   }
 }
 
-function normalizeKeyCode(rawKey: string): string {
-  const digits = rawKey.replace(/\D/g, '');
-  if (digits.length !== 6) return '';
-  return `${digits.slice(0, 3)}-${digits.slice(3)}`;
-}
-
-function generateUniqueKeyCode(): string {
+function generateUniqueCode(isTaken: (code: string) => boolean): string {
   for (let attempt = 0; attempt < 20; attempt += 1) {
     const num = randomInt(100000, 1000000).toString();
     const formatted = `${num.slice(0, 3)}-${num.slice(3)}`;
-    if (!keyRooms.has(formatted)) {
+    if (!isTaken(formatted)) {
       return formatted;
     }
   }
@@ -297,6 +302,150 @@ function recordFailedKeyAttempt(client: ConnectedClient): void {
   client.failedKeyAttempts.push(Date.now());
 }
 
+function recentAttempts(timestamps: number[]): number[] {
+  const cutoff = Date.now() - KEY_RATE_WINDOW_MS;
+  return timestamps.filter((ts) => ts > cutoff);
+}
+
+function sendLinkError(client: ConnectedClient, message: string): void {
+  sendJson(client.socket, { type: 'link-error', message });
+}
+
+/** `exceptId` is the side that caused it and already knows. */
+function notifyLinkEnded(
+  session: LinkSession,
+  reason: LinkEndReason,
+  exceptId?: string,
+): void {
+  for (const id of [session.hostId, session.request?.joinerId]) {
+    const member = id && id !== exceptId ? clients.get(id) : undefined;
+    if (member) sendJson(member.socket, { type: 'link-ended', reason });
+  }
+}
+
+/** Ends the link this connection hosts or is waiting to join. */
+function dropLink(client: ConnectedClient, reason: LinkEndReason): void {
+  const session = links.findByMember(client.id);
+  if (!session) return;
+  links.remove(session);
+  notifyLinkEnded(session, reason, client.id);
+}
+
+function joinLink(client: ConnectedClient, rawCode: unknown): void {
+  const groupFails = recentAttempts(
+    failedLinkAttempts.get(client.lanGroup) ?? [],
+  );
+  if (isKeyRateLimited(client) || groupFails.length >= MAX_KEY_FAILS_PER_MIN) {
+    sendLinkError(client, 'Too many invalid attempts. Please wait a minute.');
+    return;
+  }
+  const fail = (message: string): void => {
+    recordFailedKeyAttempt(client);
+    failedLinkAttempts.set(client.lanGroup, [...groupFails, Date.now()]);
+    sendLinkError(client, message);
+  };
+
+  const code = normalizeCode(rawCode);
+  if (!code) return fail('Enter a valid 6-digit link code.');
+  const session = links.get(code);
+  const host = session ? clients.get(session.hostId) : undefined;
+  if (!session || !host) return fail('Link code not found or expired.');
+  if (!client.deviceId) {
+    return sendLinkError(client, 'Linking is not available in this browser.');
+  }
+  if (isSameDevice(host, client)) {
+    return sendLinkError(client, 'These browsers are already one device.');
+  }
+  // Browsers on one machine share its network. This keeps a link sent from elsewhere from working.
+  if (host.lanGroup !== client.lanGroup) {
+    return fail(
+      'Both browsers must use the same network. Turn off any VPN or iCloud Private Relay and try again.',
+    );
+  }
+  // Linked browsers are hidden from each other, so two different devices must never be linked.
+  if (host.deviceKind !== client.deviceKind || host.os !== client.os) {
+    return sendLinkError(
+      client,
+      'Linking is only for browsers on the same device. To send files between devices, just open LocalDrop on both.',
+    );
+  }
+  if (session.request) {
+    if (session.request.joinerId === client.id) return;
+    return sendLinkError(client, 'That code is already being used.');
+  }
+
+  dropLink(client, 'cancelled');
+  const requestId = randomUUID();
+  const check = randomInt(10, 100);
+  session.request = { id: requestId, joinerId: client.id };
+  sendJson(host.socket, {
+    type: 'link-request',
+    requestId,
+    name: client.name,
+    os: client.os,
+    browser: client.browser,
+    check,
+  });
+  sendJson(client.socket, {
+    type: 'link-pending',
+    check,
+    name: host.name,
+    browser: host.browser,
+  });
+}
+
+/** The hosted session with this pending request, or null after telling the client. */
+function findOwnRequest(
+  client: ConnectedClient,
+  requestId: unknown,
+): LinkSession | null {
+  const session = links.findByMember(client.id);
+  if (session?.hostId === client.id && session.request?.id === requestId) {
+    return session;
+  }
+  sendLinkError(client, 'That link request is no longer active.');
+  return null;
+}
+
+/** The secret is passed straight from this message to the joiner: never stored or logged. */
+function approveLink(
+  client: ConnectedClient,
+  requestId: unknown,
+  deviceSecret: string,
+): void {
+  const session = findOwnRequest(client, requestId);
+  if (!session?.request) return;
+  const joiner = clients.get(session.request.joinerId);
+  const deviceId = deriveDeviceId(deviceSecret);
+  if (!joiner || deviceId === null || deviceId !== client.deviceId) {
+    sendLinkError(client, 'Could not link. Start again.');
+    return;
+  }
+  links.remove(session);
+  sendJson(joiner.socket, {
+    type: 'link-approved',
+    deviceSecret,
+    name: client.name,
+  });
+  sendJson(client.socket, {
+    type: 'link-done',
+    name: joiner.name,
+    browser: joiner.browser,
+  });
+}
+
+/** Other registered connections of the same device, most recently used first. */
+function siblingsOf(client: ConnectedClient): ConnectedClient[] {
+  return Array.from(clients.values())
+    .filter(
+      (other) =>
+        other.id !== client.id &&
+        other.activeSeq !== 0 &&
+        isSameDevice(other, client),
+    )
+    .sort((a, b) => b.activeSeq - a.activeSeq);
+}
+
 /** The code tells a still-live page (a duplicated tab) to take a new client id. */
 function closeReplacedSocket(socket: WebSocket): void {
   socket.close(REPLACED_CLOSE_CODE, 'Replaced by a newer connection');
@@ -333,6 +482,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
           if (existing.id !== client.id && existing.clientKey === incomingKey) {
             const oldGroup = existing.lanGroup;
             leaveCurrentKeyRoom(existing);
+            dropLink(existing, 'left');
             clients.delete(existing.id);
             notifyPeerLeftLan(existing.id, oldGroup);
             closeReplacedSocket(existing.socket);
@@ -340,7 +490,9 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         }
       }
 
-      client.deviceId = deriveDeviceId(msg.deviceSecret);
+      const deviceId = deriveDeviceId(msg.deviceSecret);
+      if (client.deviceId !== deviceId) dropLink(client, 'left');
+      client.deviceId = deviceId;
       client.activeSeq =
         msg.background === true ? --backgroundSeqCounter : ++activeSeqCounter;
       client.name = msg.name.slice(0, 40) || 'Unnamed Device';
@@ -349,6 +501,12 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
       client.browser = msg.browser.slice(0, 24);
       client.model =
         typeof msg.model === 'string' ? msg.model.trim().slice(0, 32) : '';
+      // A linked browser may have missed a rename while it was closed.
+      const sibling = msg.linked === true ? siblingsOf(client)[0] : undefined;
+      if (sibling && sibling.name !== client.name) {
+        client.name = sibling.name;
+        sendJson(client.socket, { type: 'device-renamed', name: client.name });
+      }
       void resolveIceServers().then((iceServers) => {
         sendJson(client.socket, {
           type: 'registered',
@@ -366,11 +524,19 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
     }
 
     case 'rename': {
-      client.name = msg.name.slice(0, 40) || client.name;
+      const name = typeof msg.name === 'string' ? msg.name.slice(0, 40) : '';
+      if (name) client.name = name;
       if (typeof msg.model === 'string' && msg.model.trim().length > 0) {
         client.model = msg.model.trim().slice(0, 32);
       }
       notifyPeerUpdated(client);
+      if (!name) break;
+      // One card per device, so every connection of it carries the same name.
+      for (const other of siblingsOf(client)) {
+        other.name = name;
+        sendJson(other.socket, { type: 'device-renamed', name });
+        notifyPeerUpdated(other);
+      }
       break;
     }
 
@@ -391,7 +557,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
 
     case 'create-key': {
       leaveCurrentKeyRoom(client);
-      const code = generateUniqueKeyCode();
+      const code = generateUniqueCode((candidate) => keyRooms.has(candidate));
       const expiresAt = Date.now() + KEY_TTL_MS;
       const room: KeyRoom = {
         code,
@@ -421,7 +587,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         return;
       }
 
-      const normalized = normalizeKeyCode(msg.key);
+      const normalized = normalizeCode(msg.key);
       if (!normalized) {
         recordFailedKeyAttempt(client);
         sendJson(client.socket, {
@@ -461,6 +627,40 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         type: 'peers',
         peers: getVisiblePeersFor(client),
       });
+      break;
+    }
+
+    case 'create-link': {
+      if (!client.deviceId) {
+        sendLinkError(client, 'Linking is not available in this browser.');
+        return;
+      }
+      dropLink(client, 'cancelled');
+      const { code, expiresAt } = links.create(client.id);
+      sendJson(client.socket, { type: 'link-created', code, expiresAt });
+      break;
+    }
+
+    case 'join-link': {
+      joinLink(client, msg.code);
+      break;
+    }
+
+    case 'approve-link': {
+      approveLink(client, msg.requestId, msg.deviceSecret);
+      break;
+    }
+
+    case 'decline-link': {
+      const session = findOwnRequest(client, msg.requestId);
+      if (!session) return;
+      links.remove(session);
+      notifyLinkEnded(session, 'declined', client.id);
+      break;
+    }
+
+    case 'cancel-link': {
+      dropLink(client, 'cancelled');
       break;
     }
 
@@ -547,6 +747,7 @@ async function bootstrap(): Promise<void> {
       if (!clients.has(id)) return;
       const group = client.lanGroup;
       leaveCurrentKeyRoom(client);
+      dropLink(client, 'left');
       clients.delete(id);
       notifyPeerLeftLan(id, group);
     });
@@ -565,6 +766,9 @@ async function bootstrap(): Promise<void> {
 
   const expiryTimer = setInterval(() => {
     const now = Date.now();
+    for (const [group, attempts] of failedLinkAttempts.entries()) {
+      if (recentAttempts(attempts).length === 0) failedLinkAttempts.delete(group);
+    }
     for (const [code, room] of keyRooms.entries()) {
       if (room.expiresAt < now) {
         for (const memberId of room.memberIds) {
@@ -600,6 +804,7 @@ async function bootstrap(): Promise<void> {
   function shutdown(): void {
     clearInterval(heartbeatTimer);
     clearInterval(expiryTimer);
+    links.clear();
     for (const client of clients.values()) {
       client.socket.close(1001, 'Server restarting');
     }

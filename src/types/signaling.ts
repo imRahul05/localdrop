@@ -51,6 +51,8 @@ export interface RegisterPayload {
   deviceSecret?: string;
   /** The page was hidden while registering, so it must not take over from a tab in use. */
   background?: boolean;
+  /** This browser is linked, so it takes the name its device already uses. */
+  linked?: boolean;
   name: string;
   deviceKind: DeviceKind;
   os: string;
@@ -60,12 +62,37 @@ export interface RegisterPayload {
 
 export interface RenamePayload {
   type: 'rename';
-  name: string;
+  /** Absent when only the model is reported, so a stale name is never spread to linked browsers. */
+  name?: string;
   model?: string;
 }
 
 export interface ActivePayload {
   type: 'active';
+}
+
+export interface CreateLinkPayload {
+  type: 'create-link';
+}
+
+export interface JoinLinkPayload {
+  type: 'join-link';
+  code: string;
+}
+
+export interface ApproveLinkPayload {
+  type: 'approve-link';
+  requestId: string;
+  deviceSecret: string;
+}
+
+export interface DeclineLinkPayload {
+  type: 'decline-link';
+  requestId: string;
+}
+
+export interface CancelLinkPayload {
+  type: 'cancel-link';
 }
 
 export interface CreateKeyPayload {
@@ -102,6 +129,11 @@ export type ClientMessage =
   | RegisterPayload
   | RenamePayload
   | ActivePayload
+  | CreateLinkPayload
+  | JoinLinkPayload
+  | ApproveLinkPayload
+  | DeclineLinkPayload
+  | CancelLinkPayload
   | CreateKeyPayload
   | JoinKeyPayload
   | LeaveKeyPayload
@@ -170,7 +202,71 @@ export interface ServerCallControlMessage {
   reason?: CallDeclineReason;
 }
 
+export interface LinkCreatedMessage {
+  type: 'link-created';
+  code: string;
+  expiresAt: number;
+}
+
+export interface LinkRequestMessage {
+  type: 'link-request';
+  requestId: string;
+  name: string;
+  os: string;
+  browser: string;
+  /** Shown on both screens so the host approves the right browser. */
+  check: number;
+}
+
+export interface LinkPendingMessage {
+  type: 'link-pending';
+  check: number;
+  name: string;
+  browser: string;
+}
+
+/** The only message that carries a secret to a client, sent after the host approved. */
+export interface LinkApprovedMessage {
+  type: 'link-approved';
+  deviceSecret: string;
+  name: string;
+}
+
+export interface LinkDoneMessage {
+  type: 'link-done';
+  name: string;
+  browser: string;
+}
+
+export type LinkEndReason = 'declined' | 'cancelled' | 'expired' | 'left';
+
+export interface LinkEndedMessage {
+  type: 'link-ended';
+  reason: LinkEndReason;
+}
+
+export interface LinkErrorMessage {
+  type: 'link-error';
+  message: string;
+}
+
+export interface DeviceRenamedMessage {
+  type: 'device-renamed';
+  name: string;
+}
+
+export type LinkServerMessage =
+  | LinkCreatedMessage
+  | LinkRequestMessage
+  | LinkPendingMessage
+  | LinkApprovedMessage
+  | LinkDoneMessage
+  | LinkEndedMessage
+  | LinkErrorMessage;
+
 export type ServerMessage =
+  | LinkServerMessage
+  | DeviceRenamedMessage
   | RegisteredMessage
   | PeersListMessage
   | KeyCreatedMessage

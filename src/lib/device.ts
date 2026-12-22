@@ -30,7 +30,11 @@ interface NavigatorWithUAData extends Navigator {
 }
 
 export const DEVICE_NAME_STORAGE_KEY = 'localdrop_device_name';
-const DEVICE_SECRET_KEY = 'localdrop_device_secret';
+export const DEVICE_SECRET_KEY = 'localdrop_device_secret';
+export const DEVICE_LINKED_KEY = 'localdrop_device_linked';
+/** The name saved before linking, '' if there was none. Restored on unlink. */
+const NAME_BEFORE_LINK_KEY = 'localdrop_device_name_before_link';
+const STORAGE_PROBE_KEY = 'localdrop_storage_probe';
 const CODENAME_KEY = 'localdrop_device_codename';
 
 const ADJECTIVES = [
@@ -172,6 +176,85 @@ export function getOrCreateDeviceSecret(): string {
   }
   memorySecret ??= generateDeviceSecret();
   return memorySecret;
+}
+
+/** Writes and reads back, so blocked or full storage is never mistaken for success. */
+function store(key: string, value: string): boolean {
+  try {
+    window.localStorage.setItem(key, value);
+    return window.localStorage.getItem(key) === value;
+  } catch {
+    return false;
+  }
+}
+
+export function canStoreIdentity(): boolean {
+  const ok = store(STORAGE_PROBE_KEY, '1');
+  if (ok) window.localStorage.removeItem(STORAGE_PROBE_KEY);
+  return ok;
+}
+
+export function isDeviceLinked(): boolean {
+  try {
+    return window.localStorage.getItem(DEVICE_LINKED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markDeviceLinked(): boolean {
+  return store(DEVICE_LINKED_KEY, '1');
+}
+
+/**
+ * Takes on another browser's identity. The name is written first, so tabs reacting to the new
+ * secret already see it. False if the secret is malformed or could not be saved.
+ */
+export function adoptDeviceIdentity(secret: string, name: string): boolean {
+  if (!DEVICE_SECRET_PATTERN.test(secret)) return false;
+  rememberOwnName();
+  saveNameIfPossible(name);
+  return store(DEVICE_SECRET_KEY, secret) && markDeviceLinked();
+}
+
+/** Only the first link counts: a later one would remember the previous host's name. */
+function rememberOwnName(): void {
+  try {
+    if (window.localStorage.getItem(NAME_BEFORE_LINK_KEY) !== null) return;
+    const saved = window.localStorage.getItem(DEVICE_NAME_STORAGE_KEY);
+    store(NAME_BEFORE_LINK_KEY, saved ?? '');
+  } catch {
+    // Saving the secret reports blocked storage.
+  }
+}
+
+/** Nothing was remembered by a browser that only ever hosted, so it keeps its name. */
+function restoreOwnName(): void {
+  const previous = window.localStorage.getItem(NAME_BEFORE_LINK_KEY);
+  if (previous === null) return;
+  if (previous) saveNameIfPossible(previous);
+  else window.localStorage.removeItem(DEVICE_NAME_STORAGE_KEY);
+  window.localStorage.removeItem(NAME_BEFORE_LINK_KEY);
+}
+
+/**
+ * Unlink: a fresh secret makes this browser its own device again. The name is restored first,
+ * so tabs reacting to the new secret already see it.
+ */
+export function resetDeviceIdentity(): boolean {
+  if (!canStoreIdentity()) return false;
+  restoreOwnName();
+  if (!store(DEVICE_SECRET_KEY, generateDeviceSecret())) return false;
+  window.localStorage.removeItem(DEVICE_LINKED_KEY);
+  return true;
+}
+
+function saveNameIfPossible(name: string): void {
+  try {
+    saveDeviceName(name);
+  } catch {
+    // The name is cosmetic; saving the secret reports blocked storage.
+  }
 }
 
 export function detectDeviceProfile(): LocalDeviceProfile {

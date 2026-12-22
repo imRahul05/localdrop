@@ -12,6 +12,7 @@ import {
   ArrowDownToLine,
   Gamepad2,
   KeyRound,
+  Link2,
   MessageSquareText,
   Moon,
   Send,
@@ -23,6 +24,8 @@ import {
 import { IncomingCallBanner } from '@/components/IncomingCallBanner';
 import { IncomingOfferSheet } from '@/components/IncomingOfferSheet';
 import { KeyPairingPanel } from '@/components/KeyPairingPanel';
+import { LinkApprovalSheet } from '@/components/LinkApprovalSheet';
+import { LinkBrowserPanel } from '@/components/LinkBrowserPanel';
 import { QrCodeBox } from '@/components/QrCodeBox';
 import { RadarStage } from '@/components/RadarStage';
 import { ReadyToSendPanel } from '@/components/ReadyToSendPanel';
@@ -32,8 +35,11 @@ import { VideoCallModal } from '@/components/VideoCallModal';
 import {
   detectDeviceModelHint,
   detectDeviceProfile,
+  DEVICE_LINKED_KEY,
   DEVICE_NAME_STORAGE_KEY,
+  DEVICE_SECRET_KEY,
   getOrCreateDeviceSecret,
+  isDeviceLinked,
   saveDeviceName,
   type LocalDeviceProfile,
 } from '@/lib/device';
@@ -52,6 +58,13 @@ import {
   isVelaEmbed,
   type HostBridge,
 } from '@/lib/host-bridge';
+import { parseLinkHash } from '@/lib/link-code';
+import {
+  createLinkController,
+  INITIAL_LINK_SNAPSHOT,
+  type LinkController,
+  type LinkSnapshot,
+} from '@/lib/link-controller';
 import { cleanupStaleOpfsFiles } from '@/lib/opfs';
 import {
   isTrustedPeer,
@@ -143,6 +156,8 @@ export default function HomePage() {
 
   const [showPhoneQr, setShowPhoneQr] = useState(false);
   const [showKeyPanel, setShowKeyPanel] = useState(false);
+  const [showLinkPanel, setShowLinkPanel] = useState(false);
+  const [link, setLink] = useState<LinkSnapshot>(INITIAL_LINK_SNAPSHOT);
   const [showMiniGame, setShowMiniGame] = useState(false);
   const [showTextPanel, setShowTextPanel] = useState(false);
   const [pendingCallLinkKey, setPendingCallLinkKey] = useState<string | null>(
@@ -174,12 +189,16 @@ export default function HomePage() {
   const managerRef = useRef<PeerTransferManager | null>(null);
   const callControllerRef = useRef<VideoCallController | null>(null);
   const bridgeRef = useRef<HostBridge | null>(null);
+  const linkRef = useRef<LinkController | null>(null);
+  /** A transfer or call that registering again would cut off. */
+  const isBusyRef = useRef(false);
+  const syncIdentityRef = useRef<() => void>(() => undefined);
 
-  const sendWsMessage = useCallback((msg: ClientMessage) => {
+  const sendWsMessage = useCallback((msg: ClientMessage): boolean => {
     const socket = socketRef.current;
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify(msg));
-    }
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify(msg));
+    return true;
   }, []);
 
   const upsertTransfer = useCallback((updated: FileTransferItem) => {
@@ -231,6 +250,23 @@ export default function HomePage() {
     });
     managerRef.current = manager;
 
+    const linkController = createLinkController({
+      send: sendWsMessage,
+      emit: (event) => bridgeRef.current?.emit(event),
+      onIdentityChange: () => syncIdentityRef.current(),
+      onChange: (snapshot) => {
+        setLink(snapshot);
+        if (snapshot.view.step === 'confirm') {
+          setShowLinkPanel(true);
+          setShowPhoneQr(false);
+          setShowKeyPanel(false);
+          setShowTextPanel(false);
+          setShowMiniGame(false);
+        }
+      },
+    });
+    linkRef.current = linkController;
+
     const callController = createVideoCallController({
       sendSignal: (payload) => sendWsMessage(payload),
       sendCallControl: (payload) => sendWsMessage(payload),
@@ -270,6 +306,8 @@ export default function HomePage() {
           setKeyError(null);
         },
         sendWs: (msg) => sendWsMessage(msg),
+        getLinkController: () => linkRef.current,
+        isLinked: isDeviceLinked,
         getDeviceName: () => profileRef.current.name,
         rename: (name) => {
           saveDeviceName(name);
@@ -280,6 +318,12 @@ export default function HomePage() {
         },
       });
     }
+    const showName = (name: string): void => {
+      if (name === profileRef.current.name) return;
+      const updated = { ...profileRef.current, name };
+      profileRef.current = updated;
+      setDeviceProfile(updated);
+    };
     const applyConnections = (connections: PeerDevice[]): void => {
       rosterRef.current = updateRoster(rosterRef.current, connections);
       setRoster(rosterRef.current);
@@ -297,22 +341,39 @@ export default function HomePage() {
     window.addEventListener('focus', announceActive);
     document.addEventListener('visibilitychange', announceActive);
 
-    // Another tab changed trust or the name. Nothing is written back here, so tabs cannot loop.
+    // Another tab changed something. Nothing is written or sent back, so tabs cannot loop:
+    // the server passes a rename on to every connection of the device.
     const handleStorage = (event: StorageEvent): void => {
       if (event.key === TRUSTED_STORAGE_KEY) {
         trustedIdsRef.current = loadTrustedDeviceIds();
         setTrustedIds(trustedIdsRef.current);
         return;
       }
-      if (event.key !== DEVICE_NAME_STORAGE_KEY) return;
-      const name = event.newValue?.trim();
-      if (!name || name === profileRef.current.name) return;
-      const updated = { ...profileRef.current, name };
-      profileRef.current = updated;
-      setDeviceProfile(updated);
-      sendWsMessage({ type: 'rename', name, model: updated.model });
+      if (event.key === DEVICE_SECRET_KEY) {
+        syncIdentityRef.current();
+      } else if (event.key === DEVICE_LINKED_KEY) {
+        linkController.refresh();
+      } else if (event.key === DEVICE_NAME_STORAGE_KEY) {
+        // Removed by an unlink: the profile falls back to this browser's codename.
+        showName(detectDeviceProfile().name);
+      }
     };
     window.addEventListener('storage', handleStorage);
+
+    // An invite only ever opens the confirm step. Vela hosts links and never joins one.
+    const handleLinkHash = (): void => {
+      const code = parseLinkHash(window.location.hash);
+      if (code === null || embedded) return;
+      window.history.replaceState(
+        window.history.state,
+        '',
+        `${window.location.pathname}${window.location.search}`,
+      );
+      setShowLinkPanel(true);
+      linkController.askToJoin(code);
+    };
+    window.addEventListener('hashchange', handleLinkHash);
+    handleLinkHash();
 
     if (!embedded && 'serviceWorker' in navigator) {
       void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
@@ -330,6 +391,8 @@ export default function HomePage() {
     let isUnmounted = false;
     let reconnectAttempt = 0;
     let waitingForOnline = false;
+    let hasRegistered = false;
+    let registeredSecret: string | null = null;
     const handleOnline = (): void => {
       if (!waitingForOnline || isUnmounted) return;
       waitingForOnline = false;
@@ -347,7 +410,12 @@ export default function HomePage() {
         reconnectAttempt = 0;
         setConnectionStatus('connected');
         bridgeRef.current?.emit({ type: 'connection', status: 'connected' });
-        bridgeRef.current?.emit({ type: 'ready', name: profileRef.current.name });
+        bridgeRef.current?.emit({
+          type: 'ready',
+          name: profileRef.current.name,
+          linked: isDeviceLinked(),
+        });
+        linkController.refresh();
         setDeviceProfile(profileRef.current);
         setTheme(
           window.localStorage.getItem(THEME_STORAGE_KEY) === 'light'
@@ -366,8 +434,12 @@ export default function HomePage() {
           JSON.stringify({
             type: 'register',
             clientId: getOrCreateTabClientId(),
-            deviceSecret: getOrCreateDeviceSecret(),
-            background: document.visibilityState === 'hidden',
+            deviceSecret: (registeredSecret = getOrCreateDeviceSecret()),
+            // Vela reconnecting by itself must not take over from a browser tab in use.
+            background:
+              (embedded && hasRegistered) ||
+              document.visibilityState === 'hidden',
+            linked: isDeviceLinked(),
             name: profileRef.current.name,
             deviceKind: profileRef.current.deviceKind,
             os: profileRef.current.os,
@@ -375,6 +447,7 @@ export default function HomePage() {
             model: profileRef.current.model,
           } satisfies ClientMessage),
         );
+        hasRegistered = true;
 
         void detectDeviceModelHint().then((model) => {
           if (!model || isUnmounted) return;
@@ -388,7 +461,6 @@ export default function HomePage() {
             ws.send(
               JSON.stringify({
                 type: 'rename',
-                name: updated.name,
                 model,
               } satisfies ClientMessage),
             );
@@ -498,6 +570,27 @@ export default function HomePage() {
             void callController.handleCallControl(msg);
             break;
           }
+          case 'link-created':
+          case 'link-request':
+          case 'link-pending':
+          case 'link-approved':
+          case 'link-done':
+          case 'link-ended':
+          case 'link-error': {
+            linkController.handleMessage(msg);
+            break;
+          }
+          case 'device-renamed': {
+            // Unlinked but still busy under the old identity: that name is no longer ours.
+            if (getOrCreateDeviceSecret() !== registeredSecret) break;
+            try {
+              saveDeviceName(msg.name);
+            } catch {
+              // Storage is blocked: the name lasts as long as this page.
+            }
+            showName(msg.name);
+            break;
+          }
         }
       };
 
@@ -505,6 +598,7 @@ export default function HomePage() {
         setConnectionStatus('disconnected');
         bridgeRef.current?.emit({ type: 'connection', status: 'disconnected' });
         if (isUnmounted) return;
+        linkController.handleDisconnect();
         // A duplicated tab copied this tab's id: take a new one, or the two evict each other forever.
         if (event.code === REPLACED_CLOSE_CODE) createTabClientId();
         if (!embedded) {
@@ -525,6 +619,30 @@ export default function HomePage() {
       };
     }
 
+    // Linking or unlinking (here or in another tab) changed the secret: register under it now.
+    syncIdentityRef.current = (): void => {
+      if (isUnmounted || registeredSecret === null) return;
+      if (getOrCreateDeviceSecret() === registeredSecret) return;
+      // Shown at once, even if registering again has to wait.
+      showName(detectDeviceProfile().name);
+      if (isBusyRef.current) return;
+      const previous = socketRef.current;
+      // Disconnected: the pending reconnect reads the new secret.
+      if (previous?.readyState !== WebSocket.OPEN) return;
+      previous.onopen = previous.onmessage = previous.onclose = null;
+      linkController.handleDisconnect();
+      previous.close();
+      manager.closeAll();
+      // The server drops the pairing room with the old connection.
+      if (activeKeyRef.current) {
+        activeKeyRef.current = null;
+        setActiveKey(null);
+        bridgeRef.current?.emit({ type: 'key-left' });
+      }
+      applyConnections([]);
+      connect();
+    };
+
     connect();
 
     return () => {
@@ -533,6 +651,8 @@ export default function HomePage() {
       window.removeEventListener('focus', announceActive);
       document.removeEventListener('visibilitychange', announceActive);
       window.removeEventListener('storage', handleStorage);
+      window.removeEventListener('hashchange', handleLinkHash);
+      syncIdentityRef.current = () => undefined;
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
       }
@@ -556,6 +676,18 @@ export default function HomePage() {
   const hasActiveTransfer = transfers.some(
     (item) => item.status === 'transferring',
   );
+  /** A transfer to a device that already left can never finish, so it does not count. */
+  const isBusy =
+    Boolean(callState && callState.phase !== 'idle') ||
+    transfers.some(
+      (item) =>
+        (item.status === 'transferring' || item.status === 'waiting-accept') &&
+        roster.connections.some((peer) => peer.id === item.peerId),
+    );
+  useEffect(() => {
+    isBusyRef.current = isBusy;
+    if (!isBusy) syncIdentityRef.current();
+  }, [isBusy]);
   const pendingIncomingOffers = transfers.filter(
     (item) =>
       item.itemKind === 'file' &&
@@ -698,6 +830,7 @@ export default function HomePage() {
   function handleOpenVideoCall(): void {
     setShowPhoneQr(false);
     setShowKeyPanel(false);
+    setShowLinkPanel(false);
     setShowTextPanel(false);
     setShowMiniGame(false);
     setPendingCallLinkKey(null);
@@ -814,6 +947,7 @@ export default function HomePage() {
               onClick={() => {
                 setShowPhoneQr((prev) => !prev);
                 setShowKeyPanel(false);
+                setShowLinkPanel(false);
                 setShowTextPanel(false);
                 setShowMiniGame(false);
               }}
@@ -849,6 +983,7 @@ export default function HomePage() {
               setShowTextPanel((prev) => !prev);
               setShowPhoneQr(false);
               setShowKeyPanel(false);
+              setShowLinkPanel(false);
               setShowMiniGame(false);
             }}
             aria-label="Send text"
@@ -868,6 +1003,7 @@ export default function HomePage() {
               setShowMiniGame((prev) => !prev);
               setShowPhoneQr(false);
               setShowKeyPanel(false);
+              setShowLinkPanel(false);
               setShowTextPanel(false);
             }}
             aria-label="Play mini-game"
@@ -884,7 +1020,30 @@ export default function HomePage() {
           <button
             type="button"
             onClick={() => {
+              setShowLinkPanel((prev) => !prev);
+              setShowKeyPanel(false);
+              setShowPhoneQr(false);
+              setShowMiniGame(false);
+              setShowTextPanel(false);
+            }}
+            aria-label="Link browsers"
+            aria-expanded={showLinkPanel}
+            title="Link browsers"
+            className={`inline-flex h-9 items-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors sm:h-10 sm:px-4 sm:text-sm ${
+              showLinkPanel
+                ? 'border-blue-500/50 bg-blue-500/15 text-blue-500'
+                : 'border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+            }`}
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            <span className="hidden lg:inline">Link browsers</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               setShowKeyPanel((prev) => !prev);
+              setShowLinkPanel(false);
               setShowPhoneQr(false);
               setShowMiniGame(false);
               setShowTextPanel(false);
@@ -902,7 +1061,7 @@ export default function HomePage() {
       </header>
 
       {/* Optional Top Drawers (Phone QR, Text Share, Remote Key) */}
-      {showPhoneQr || showTextPanel || showKeyPanel ? (
+      {showPhoneQr || showTextPanel || showKeyPanel || showLinkPanel ? (
         <div className="relative z-20 mx-auto w-full max-w-2xl px-4 pb-2 sm:px-8">
           {showPhoneQr && phoneQrUrl ? (
             <div className="animate-float-in flex flex-col items-center justify-between gap-4 rounded-[20px] border border-[var(--border-subtle)] bg-[var(--bg-surface-solid)] p-5 shadow-sm sm:flex-row">
@@ -1001,6 +1160,20 @@ export default function HomePage() {
             </form>
           ) : null}
 
+          {showLinkPanel ? (
+            <LinkBrowserPanel
+              link={link}
+              isBusy={isBusy}
+              isConnected={connectionStatus === 'connected'}
+              onCreate={() => linkRef.current?.createLink()}
+              onEnterCode={(code) => linkRef.current?.askToJoin(code)}
+              onConfirm={() => linkRef.current?.confirmJoin()}
+              onCancel={() => linkRef.current?.cancel()}
+              onUnlink={() => linkRef.current?.unlink()}
+              onClose={() => setShowLinkPanel(false)}
+            />
+          ) : null}
+
           {showKeyPanel ? (
             <KeyPairingPanel
               activeKey={activeKey}
@@ -1089,6 +1262,23 @@ export default function HomePage() {
           ) : null}
         </aside>
       </main>
+
+      {/* Outside the drawer, so a request is seen even when the panel is closed. */}
+      {link.view.step === 'request' ? (
+        <LinkApprovalSheet
+          request={link.view}
+          onApprove={(requestId) => {
+            linkRef.current?.approve(requestId);
+            // Show the outcome even if the panel was closed.
+            setShowLinkPanel(true);
+            setShowPhoneQr(false);
+            setShowKeyPanel(false);
+            setShowTextPanel(false);
+            setShowMiniGame(false);
+          }}
+          onDecline={(requestId) => linkRef.current?.decline(requestId)}
+        />
+      ) : null}
 
       {/* Floating AirDrop-style Incoming Offer Sheet (No Scrolling Needed on Mobile) */}
       <IncomingOfferSheet
