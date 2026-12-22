@@ -81,6 +81,10 @@ const SAMPLES: {
       reason: 'busy',
     },
   ],
+  metric: [
+    { type: 'metric', event: 'transfer-completed' },
+    { type: 'metric', event: 'transfer-completed' },
+  ],
 };
 
 /** Each field is given every one of these whose type differs from its own. */

@@ -194,6 +194,7 @@ export default function HomePage() {
   /** A transfer or call that registering again would cut off. */
   const isBusyRef = useRef(false);
   const syncIdentityRef = useRef<() => void>(() => undefined);
+  const reportedTransferIdsRef = useRef<Set<string>>(new Set());
 
   const sendWsMessage = useCallback((msg: ClientMessage): boolean => {
     const socket = socketRef.current;
@@ -202,35 +203,46 @@ export default function HomePage() {
     return true;
   }, []);
 
-  const upsertTransfer = useCallback((updated: FileTransferItem) => {
-    bridgeRef.current?.reportTransfer(updated);
-    if (
-      updated.itemKind === 'file' &&
-      updated.direction === 'receive' &&
-      updated.status === 'waiting-accept'
-    ) {
-      const senderPeer = rosterRef.current.connections.find(
-        (p) => p.id === updated.peerId,
-      );
-      if (senderPeer && isTrustedPeer(senderPeer, trustedIdsRef.current)) {
-        window.setTimeout(() => {
-          managerRef.current?.acceptIncomingTransfer(updated.transferId);
-        }, 0);
+  const upsertTransfer = useCallback(
+    (updated: FileTransferItem) => {
+      bridgeRef.current?.reportTransfer(updated);
+      if (
+        updated.direction === 'send' &&
+        updated.status === 'completed' &&
+        !reportedTransferIdsRef.current.has(updated.transferId)
+      ) {
+        reportedTransferIdsRef.current.add(updated.transferId);
+        sendWsMessage({ type: 'metric', event: 'transfer-completed' });
       }
-    }
+      if (
+        updated.itemKind === 'file' &&
+        updated.direction === 'receive' &&
+        updated.status === 'waiting-accept'
+      ) {
+        const senderPeer = rosterRef.current.connections.find(
+          (p) => p.id === updated.peerId,
+        );
+        if (senderPeer && isTrustedPeer(senderPeer, trustedIdsRef.current)) {
+          window.setTimeout(() => {
+            managerRef.current?.acceptIncomingTransfer(updated.transferId);
+          }, 0);
+        }
+      }
 
-    setTransfers((prev) => {
-      const idx = prev.findIndex(
-        (item) => item.transferId === updated.transferId,
-      );
-      if (idx === -1) {
-        return [updated, ...prev];
-      }
-      const next = [...prev];
-      next[idx] = updated;
-      return next;
-    });
-  }, []);
+      setTransfers((prev) => {
+        const idx = prev.findIndex(
+          (item) => item.transferId === updated.transferId,
+        );
+        if (idx === -1) {
+          return [updated, ...prev];
+        }
+        const next = [...prev];
+        next[idx] = updated;
+        return next;
+      });
+    },
+    [sendWsMessage],
+  );
 
   useEffect(() => {
     const embedded = isVelaEmbed();

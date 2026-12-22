@@ -17,6 +17,8 @@ export type CallMediaMode = 'video' | 'audio';
 
 export type CallDeclineReason = 'declined' | 'busy' | 'full';
 
+export type UsageMetricEvent = 'transfer-completed';
+
 export interface PeerDevice {
   id: string;
   name: string;
@@ -125,6 +127,11 @@ export interface ClientCallControlPayload {
   reason?: CallDeclineReason;
 }
 
+export interface ClientMetricPayload {
+  type: 'metric';
+  event: UsageMetricEvent;
+}
+
 export type ClientMessage =
   | RegisterPayload
   | RenamePayload
@@ -138,7 +145,8 @@ export type ClientMessage =
   | JoinKeyPayload
   | LeaveKeyPayload
   | ClientSignalPayload
-  | ClientCallControlPayload;
+  | ClientCallControlPayload
+  | ClientMetricPayload;
 
 export interface IceServerConfig {
   urls: string;
