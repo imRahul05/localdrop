@@ -145,6 +145,7 @@ interface IncomingTransferState {
   totalChunks: number;
   receivedChunks: (Uint8Array | undefined)[];
   receivedIndices: Set<number>;
+  storedChunks: number;
   receivedBytes: number;
   opfsWriter: OpfsFileWriter | null;
   aesKey: CryptoKey | null;
@@ -175,6 +176,7 @@ const CHUNK_INDEX_LEN = 4;
 const FRAME_HEADER_LEN = TRANSFER_ID_LEN + CHUNK_INDEX_LEN;
 const SWARM_MIN_FILE_BYTES = 524_288;
 const PROGRESS_THROTTLE_MS = 100;
+const PEER_GONE = 'The other device disconnected before it finished.';
 
 const DEFAULT_RTC_CONFIG: RTCConfiguration = {
   iceServers: [
@@ -205,10 +207,26 @@ function parseControlMessage(raw: string): DataChannelControl | null {
     if (!parsed || typeof parsed !== 'object' || typeof parsed.kind !== 'string') {
       return null;
     }
+    if (parsed.kind === 'file-offer' && !isSaneOffer(parsed)) return null;
     return parsed;
   } catch {
     return null;
   }
+}
+
+/** The other side is not trusted: sizes from it are used to reserve memory and to place chunks. */
+function isSaneOffer(offer: FileOfferControl): boolean {
+  const { size, chunkSize, totalChunks } = offer;
+  return (
+    typeof offer.transferId === 'string' &&
+    typeof offer.name === 'string' &&
+    Number.isSafeInteger(size) &&
+    size >= 0 &&
+    Number.isSafeInteger(chunkSize) &&
+    chunkSize >= 1 &&
+    totalChunks === Math.max(1, Math.ceil(size / chunkSize)) &&
+    totalChunks < 2 ** 32
+  );
 }
 
 export class PeerTransferManager {
@@ -222,6 +240,12 @@ export class PeerTransferManager {
   private peerRoutes = new Map<string, ConnectionRoute>();
   private lastProgressEmit = new Map<string, number>();
   private cancelledIds = new Set<string>();
+  /** Peers this side called, as opposed to those that called us. */
+  private openedHere = new Set<string>();
+  /** Channels being opened, so a second send waits for the first instead of negotiating again. */
+  private opening = new Map<string, Promise<RTCDataChannel>>();
+  /** Bytes handed to each channel, to tell when one file's share of a full buffer has left. */
+  private queuedBytes = new WeakMap<RTCDataChannel, number>();
   private rtcConfig: RTCConfiguration = DEFAULT_RTC_CONFIG;
   private callbacks: PeerTransferCallbacks;
 
@@ -481,12 +505,17 @@ export class PeerTransferManager {
     const state = this.incoming.get(transferId);
     if (!state) return;
     const channel = this.channels.get(state.peerId);
-    if (!channel || channel.readyState !== 'open') return;
+    if (!channel || channel.readyState !== 'open') {
+      this.endIncoming(state, 'error', PEER_GONE);
+      return;
+    }
 
     state.accepted = true;
     state.startedAt = Date.now();
 
-    void this.prepareIncomingAndAccept(state, channel);
+    this.prepareIncomingAndAccept(state, channel).catch(() =>
+      this.endIncoming(state, 'error', PEER_GONE),
+    );
   }
 
   private async prepareIncomingAndAccept(
@@ -506,6 +535,10 @@ export class PeerTransferManager {
     }
 
     const route = await this.inspectConnectionRoute(state.peerId);
+    if (state.isCompleted) {
+      void state.opfsWriter?.abort(); // ended while it was being prepared
+      return;
+    }
     state.lastChunkAt = Date.now();
 
     if (state.swarmId && state.totalChunks > 0) {
@@ -574,94 +607,86 @@ export class PeerTransferManager {
       channel.send(JSON.stringify(declineMsg));
     }
 
-    this.callbacks.onTransferUpdate({
-      transferId,
-      peerId: state.peerId,
-      peerName: this.callbacks.getPeerName(state.peerId),
-      itemKind: 'file',
-      direction: 'receive',
-      fileName: state.name,
-      fileSize: state.size,
-      mimeType: state.mimeType,
-      progress: 0,
-      bytesTransferred: 0,
-      speedBps: 0,
-      status: 'declined',
-      isAesEncrypted: state.isAesEncrypted,
-      previewDataUrl: state.previewDataUrl,
-    });
-
-    if (state.swarmId) {
-      this.swarmToIncomingId.delete(state.swarmId);
-    }
-    this.incoming.delete(transferId);
+    this.endIncoming(state, 'declined');
   }
 
   public cancelTransfer(transferId: string): void {
-    this.cancelledIds.add(transferId);
-
     const out = this.outgoing.get(transferId);
-    if (out) {
-      const channel = this.channels.get(out.peerId);
-      if (channel && channel.readyState === 'open') {
-        const cancelMsg: FileCancelControl = {
-          kind: 'file-cancel',
-          transferId,
-        };
-        channel.send(JSON.stringify(cancelMsg));
-      }
-      this.callbacks.onTransferUpdate({
-        transferId,
-        peerId: out.peerId,
-        peerName: this.callbacks.getPeerName(out.peerId),
-        itemKind: 'file',
-        direction: 'send',
-        fileName: out.file.name,
-        fileSize: out.file.size,
-        mimeType: out.file.type || 'application/octet-stream',
-        progress: 0,
-        bytesTransferred: 0,
-        speedBps: 0,
-        status: 'cancelled',
-        isAesEncrypted: out.isAesEncrypted,
-        previewDataUrl: out.previewDataUrl,
-      });
-      this.outgoing.delete(transferId);
-      return;
-    }
-
     const inc = this.incoming.get(transferId);
-    if (inc) {
-      const channel = this.channels.get(inc.peerId);
-      if (channel && channel.readyState === 'open') {
-        const cancelMsg: FileCancelControl = {
-          kind: 'file-cancel',
-          transferId,
-        };
-        channel.send(JSON.stringify(cancelMsg));
-      }
-      void inc.opfsWriter?.abort();
-      if (inc.swarmId) {
-        this.swarmToIncomingId.delete(inc.swarmId);
-      }
-      this.callbacks.onTransferUpdate({
-        transferId,
-        peerId: inc.peerId,
-        peerName: this.callbacks.getPeerName(inc.peerId),
-        itemKind: 'file',
-        direction: 'receive',
-        fileName: inc.name,
-        fileSize: inc.size,
-        mimeType: inc.mimeType,
-        progress: 0,
-        bytesTransferred: inc.receivedBytes,
-        speedBps: 0,
-        status: 'cancelled',
-        isAesEncrypted: inc.isAesEncrypted,
-        previewDataUrl: inc.previewDataUrl,
-      });
-      this.incoming.delete(transferId);
+    const peerId = out?.peerId ?? inc?.peerId;
+    if (peerId) this.sendCancel(peerId, transferId);
+    if (out) this.endOutgoing(out, 'cancelled');
+    if (inc) this.endIncoming(inc, 'cancelled');
+  }
+
+  private sendCancel(peerId: string, transferId: string): void {
+    const channel = this.channels.get(peerId);
+    if (channel?.readyState !== 'open') return;
+    const cancelMsg: FileCancelControl = { kind: 'file-cancel', transferId };
+    channel.send(JSON.stringify(cancelMsg));
+  }
+
+  /** Every send that does not complete ends here, so the page and the host always hear about it. */
+  private endOutgoing(
+    out: OutgoingTransferState,
+    status: 'declined' | 'cancelled' | 'error',
+    errorMessage?: string,
+  ): void {
+    this.cancelledIds.add(out.transferId);
+    if (!this.outgoing.delete(out.transferId)) return;
+    this.callbacks.onTransferUpdate({
+      transferId: out.transferId,
+      peerId: out.peerId,
+      peerName: this.callbacks.getPeerName(out.peerId),
+      itemKind: 'file',
+      direction: 'send',
+      fileName: out.file.name,
+      fileSize: out.file.size,
+      mimeType: out.file.type || 'application/octet-stream',
+      progress: 0,
+      bytesTransferred: 0,
+      speedBps: 0,
+      status,
+      isAesEncrypted: out.isAesEncrypted,
+      previewDataUrl: out.previewDataUrl,
+      errorMessage,
+    });
+  }
+
+  /** The same for a file being received. */
+  private endIncoming(
+    inc: IncomingTransferState,
+    status: 'declined' | 'cancelled' | 'error',
+    errorMessage?: string,
+  ): void {
+    if (inc.isCompleted) return; // being saved, or ended already
+    inc.isCompleted = true;
+    this.cancelledIds.add(inc.transferId);
+    if (inc.stallTimer !== undefined) {
+      window.clearInterval(inc.stallTimer);
     }
+    if (inc.swarmId) {
+      this.swarmToIncomingId.delete(inc.swarmId);
+    }
+    void inc.opfsWriter?.abort();
+    this.incoming.delete(inc.transferId);
+    this.callbacks.onTransferUpdate({
+      transferId: inc.transferId,
+      peerId: inc.peerId,
+      peerName: this.callbacks.getPeerName(inc.peerId),
+      itemKind: 'file',
+      direction: 'receive',
+      fileName: inc.name,
+      fileSize: inc.size,
+      mimeType: inc.mimeType,
+      progress: 0,
+      bytesTransferred: inc.receivedBytes,
+      speedBps: 0,
+      status,
+      isAesEncrypted: inc.isAesEncrypted,
+      previewDataUrl: inc.previewDataUrl,
+      errorMessage,
+    });
   }
 
   public async handleSignal(msg: ServerSignalMessage): Promise<void> {
@@ -702,11 +727,28 @@ export class PeerTransferManager {
     }
   }
 
+  /**
+   * The server lost this peer. Files go directly between the two devices, so a phone that only dropped its
+   * signaling socket may still be sending or receiving: let that finish. A dead link closes itself.
+   */
+  public peerLeft(peerId: string): void {
+    const isBusy =
+      this.channels.get(peerId)?.readyState === 'open' &&
+      [...this.outgoing.values(), ...this.incoming.values()].some(
+        (transfer) => transfer.peerId === peerId,
+      );
+    if (!isBusy) {
+      this.closePeer(peerId);
+      return;
+    }
+    window.setTimeout(() => this.peerLeft(peerId), 5_000);
+  }
+
   public closePeer(peerId: string): void {
     const channel = this.channels.get(peerId);
     if (channel) {
-      channel.close();
       this.channels.delete(peerId);
+      channel.close();
     }
     const pc = this.connections.get(peerId);
     if (pc) {
@@ -714,14 +756,19 @@ export class PeerTransferManager {
       this.connections.delete(peerId);
     }
     this.pendingIce.delete(peerId);
+    this.peerRoutes.delete(peerId);
+    this.openedHere.delete(peerId);
+    for (const out of Array.from(this.outgoing.values())) {
+      if (out.peerId === peerId) this.endOutgoing(out, 'error', PEER_GONE);
+    }
+    for (const inc of Array.from(this.incoming.values())) {
+      // Every chunk is here and only being stored: that finishes without the sender.
+      if (inc.receivedIndices.size >= inc.totalChunks) continue;
+      if (inc.peerId === peerId) this.endIncoming(inc, 'error', PEER_GONE);
+    }
   }
 
   public closeAll(): void {
-    for (const inc of this.incoming.values()) {
-      if (inc.stallTimer !== undefined) {
-        window.clearInterval(inc.stallTimer);
-      }
-    }
     for (const peerId of Array.from(this.connections.keys())) {
       this.closePeer(peerId);
     }
@@ -778,10 +825,20 @@ export class PeerTransferManager {
     if (existing && existing.readyState === 'open') {
       return existing;
     }
+    const pending = this.opening.get(peerId);
+    if (pending) return pending;
+    const opening = this.openChannel(peerId).finally(() =>
+      this.opening.delete(peerId),
+    );
+    this.opening.set(peerId, opening);
+    return opening;
+  }
 
+  private async openChannel(peerId: string): Promise<RTCDataChannel> {
     const pc = this.createPeerConnection(peerId);
     const channel = pc.createDataChannel('localdrop-files', { ordered: true });
     this.attachChannelHandlers(peerId, channel);
+    this.openedHere.add(peerId);
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
@@ -795,6 +852,13 @@ export class PeerTransferManager {
 
     return new Promise<RTCDataChannel>((resolve, reject) => {
       const timeout = window.setTimeout(() => {
+        // The other side may have opened one to us meanwhile. Otherwise start clean on the next try.
+        const current = this.channels.get(peerId);
+        if (current?.readyState === 'open') {
+          resolve(current);
+          return;
+        }
+        this.closePeer(peerId);
         reject(new Error('Connection timed out while pairing with device.'));
       }, 20_000);
 
@@ -806,6 +870,11 @@ export class PeerTransferManager {
       channel.addEventListener('error', () => {
         window.clearTimeout(timeout);
         reject(new Error('Failed to open direct P2P channel.'));
+      });
+
+      channel.addEventListener('close', () => {
+        window.clearTimeout(timeout);
+        reject(new Error(PEER_GONE));
       });
     });
   }
@@ -840,17 +909,36 @@ export class PeerTransferManager {
 
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'disconnected') {
-        if (typeof pc.restartIce === 'function') {
-          pc.restartIce();
-        }
+        void this.restartConnection(peerId, pc);
         return;
       }
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        this.closePeer(peerId);
+        if (this.connections.get(peerId) === pc) this.closePeer(peerId);
       }
     };
 
     return pc;
+  }
+
+  /** A changed network needs a new offer: `restartIce()` alone does nothing until one is sent. */
+  private async restartConnection(
+    peerId: string,
+    pc: RTCPeerConnection,
+  ): Promise<void> {
+    // Only the side that opened the channel, or both offers would cross.
+    if (!this.openedHere.has(peerId) || pc.signalingState !== 'stable') return;
+    try {
+      const offer = await pc.createOffer({ iceRestart: true });
+      await pc.setLocalDescription(offer);
+      this.callbacks.sendSignal({
+        type: 'signal',
+        targetId: peerId,
+        signalKind: 'offer',
+        sdp: offer.sdp,
+      });
+    } catch {
+      // It either recovers by itself or ends as `failed`, which closes the peer.
+    }
   }
 
   private async flushPendingIce(
@@ -868,6 +956,10 @@ export class PeerTransferManager {
   private attachChannelHandlers(peerId: string, channel: RTCDataChannel): void {
     channel.binaryType = 'arraybuffer';
     this.channels.set(peerId, channel);
+
+    channel.onclose = () => {
+      if (this.channels.get(peerId) === channel) this.closePeer(peerId);
+    };
 
     channel.onmessage = async (event) => {
       if (typeof event.data === 'string') {
@@ -916,6 +1008,7 @@ export class PeerTransferManager {
       }
 
       case 'file-offer': {
+        if (this.incoming.has(msg.transferId)) return;
         const passphrase = this.callbacks.getPairingPassphrase();
         let aesKey: CryptoKey | null = null;
         if (msg.isAesEncrypted && passphrase && isWebCryptoAvailable()) {
@@ -938,6 +1031,7 @@ export class PeerTransferManager {
           totalChunks: msg.totalChunks,
           receivedChunks: new Array<Uint8Array | undefined>(msg.totalChunks),
           receivedIndices: new Set<number>(),
+          storedChunks: 0,
           receivedBytes: 0,
           opfsWriter: null,
           aesKey,
@@ -987,7 +1081,9 @@ export class PeerTransferManager {
               swarm.isStreaming = true;
               swarm.startedAt = Date.now();
               window.setTimeout(() => {
-                void this.streamSwarmChunks(swarm);
+                this.streamSwarmChunks(swarm).catch(() =>
+                  this.failSwarm(swarm, 'The file could not be read or sent.'),
+                );
               }, 300);
             }
             return;
@@ -995,83 +1091,28 @@ export class PeerTransferManager {
         }
 
         out.startedAt = Date.now();
-        await this.streamFileChunks(out);
+        try {
+          await this.streamFileChunks(out);
+        } catch {
+          // The file moved or changed on disk, or the channel refused it.
+          this.sendCancel(out.peerId, out.transferId);
+          this.endOutgoing(out, 'error', 'The file could not be read or sent.');
+        }
         break;
       }
 
       case 'file-decline': {
         const out = this.outgoing.get(msg.transferId);
-        if (!out) return;
-        this.callbacks.onTransferUpdate({
-          transferId: out.transferId,
-          peerId: out.peerId,
-          peerName: this.callbacks.getPeerName(out.peerId),
-          itemKind: 'file',
-          direction: 'send',
-          fileName: out.file.name,
-          fileSize: out.file.size,
-          mimeType: out.file.type || 'application/octet-stream',
-          progress: 0,
-          bytesTransferred: 0,
-          speedBps: 0,
-          status: 'declined',
-          isAesEncrypted: out.isAesEncrypted,
-          previewDataUrl: out.previewDataUrl,
-        });
-        this.outgoing.delete(msg.transferId);
+        if (out) this.endOutgoing(out, 'declined');
         break;
       }
 
       case 'file-cancel': {
         this.cancelledIds.add(msg.transferId);
         const out = this.outgoing.get(msg.transferId);
-        if (out) {
-          this.callbacks.onTransferUpdate({
-            transferId: out.transferId,
-            peerId: out.peerId,
-            peerName: this.callbacks.getPeerName(out.peerId),
-            itemKind: 'file',
-            direction: 'send',
-            fileName: out.file.name,
-            fileSize: out.file.size,
-            mimeType: out.file.type || 'application/octet-stream',
-            progress: 0,
-            bytesTransferred: 0,
-            speedBps: 0,
-            status: 'cancelled',
-            isAesEncrypted: out.isAesEncrypted,
-            previewDataUrl: out.previewDataUrl,
-          });
-          this.outgoing.delete(msg.transferId);
-        }
-
+        if (out) this.endOutgoing(out, 'cancelled');
         const inc = this.incoming.get(msg.transferId);
-        if (inc) {
-          if (inc.stallTimer !== undefined) {
-            window.clearInterval(inc.stallTimer);
-          }
-          void inc.opfsWriter?.abort();
-          if (inc.swarmId) {
-            this.swarmToIncomingId.delete(inc.swarmId);
-          }
-          this.callbacks.onTransferUpdate({
-            transferId: inc.transferId,
-            peerId: inc.peerId,
-            peerName: this.callbacks.getPeerName(inc.peerId),
-            itemKind: 'file',
-            direction: 'receive',
-            fileName: inc.name,
-            fileSize: inc.size,
-            mimeType: inc.mimeType,
-            progress: 0,
-            bytesTransferred: inc.receivedBytes,
-            speedBps: 0,
-            status: 'cancelled',
-            isAesEncrypted: inc.isAesEncrypted,
-            previewDataUrl: inc.previewDataUrl,
-          });
-          this.incoming.delete(msg.transferId);
-        }
+        if (inc) this.endIncoming(inc, 'cancelled');
         break;
       }
 
@@ -1092,7 +1133,8 @@ export class PeerTransferManager {
           const payload = swarm.aesKey
             ? await encryptChunk(swarm.aesKey, rawSlice)
             : rawSlice;
-          channel.send(this.encodeFrame(swarm.swarmId, chunkIndex, payload));
+          if (channel.readyState !== 'open') return;
+          this.sendFrame(channel, this.encodeFrame(swarm.swarmId, chunkIndex, payload));
         }
         break;
       }
@@ -1136,43 +1178,11 @@ export class PeerTransferManager {
     });
   }
 
-  /** A chunk would not decrypt (a different key): drop the whole file. */
-  private failIncoming(inc: IncomingTransferState): void {
+  /** Drops the whole file and tells the sender. */
+  private failIncoming(inc: IncomingTransferState, errorMessage: string): void {
     if (inc.isCompleted) return;
-    inc.isCompleted = true;
-    if (inc.stallTimer !== undefined) {
-      window.clearInterval(inc.stallTimer);
-    }
-    const channel = this.channels.get(inc.peerId);
-    if (channel && channel.readyState === 'open') {
-      const cancelMsg: FileCancelControl = {
-        kind: 'file-cancel',
-        transferId: inc.transferId,
-      };
-      channel.send(JSON.stringify(cancelMsg));
-    }
-    void inc.opfsWriter?.abort();
-    if (inc.swarmId) {
-      this.swarmToIncomingId.delete(inc.swarmId);
-    }
-    this.incoming.delete(inc.transferId);
-    this.callbacks.onTransferUpdate({
-      transferId: inc.transferId,
-      peerId: inc.peerId,
-      peerName: this.callbacks.getPeerName(inc.peerId),
-      itemKind: 'file',
-      direction: 'receive',
-      fileName: inc.name,
-      fileSize: inc.size,
-      mimeType: inc.mimeType,
-      progress: 0,
-      bytesTransferred: 0,
-      speedBps: 0,
-      status: 'error',
-      isAesEncrypted: true,
-      errorMessage:
-        'Could not decrypt the file: the pairing keys do not match.',
-    });
+    this.sendCancel(inc.peerId, inc.transferId);
+    this.endIncoming(inc, 'error', errorMessage);
   }
 
   private getEffectiveChunkSize(peerId: string): number {
@@ -1210,6 +1220,15 @@ export class PeerTransferManager {
     this.callbacks.onTransferUpdate(item);
   }
 
+  private failSwarm(swarm: SwarmGroupState, errorMessage: string): void {
+    for (const [peerId, transferId] of swarm.memberTransferIds) {
+      const out = this.outgoing.get(transferId);
+      if (!out) continue;
+      this.sendCancel(peerId, transferId);
+      this.endOutgoing(out, 'error', errorMessage);
+    }
+  }
+
   private async streamSwarmChunks(swarm: SwarmGroupState): Promise<void> {
     const encoder = new TextEncoder();
     const swarmIdBytes = encoder.encode(swarm.swarmId);
@@ -1225,9 +1244,7 @@ export class PeerTransferManager {
       const channel = this.channels.get(targetPeerId);
       if (!channel || channel.readyState !== 'open') continue;
 
-      if (channel.bufferedAmount > BUFFER_HIGH_WATER) {
-        await this.waitForBufferDrain(channel);
-      }
+      await this.waitForRoom(channel);
 
       const start = chunkIndex * swarm.chunkSize;
       const end = Math.min(start + swarm.chunkSize, swarm.file.size);
@@ -1242,7 +1259,8 @@ export class PeerTransferManager {
       frame.set(swarmIdBytes, 0);
       new DataView(frame.buffer).setUint32(TRANSFER_ID_LEN, chunkIndex, false);
       frame.set(payload, FRAME_HEADER_LEN);
-      channel.send(frame.buffer);
+      if (channel.readyState !== 'open') continue; // the receiver asks again for what it misses
+      this.sendFrame(channel, frame.buffer);
 
       const progress = Math.round(((chunkIndex + 1) / swarm.totalChunks) * 100);
       for (const peerId of activePeers) {
@@ -1271,6 +1289,9 @@ export class PeerTransferManager {
     for (const [peerId, tid] of swarm.memberTransferIds.entries()) {
       if (this.cancelledIds.has(tid)) continue;
       if (!swarm.acceptedPeerIds.includes(peerId)) continue;
+      const channel = this.channels.get(peerId);
+      if (channel) await this.waitUntilSent(channel);
+      if (!this.outgoing.has(tid)) continue; // left or cancelled meanwhile
       this.callbacks.onTransferUpdate({
         transferId: tid,
         peerId,
@@ -1298,7 +1319,7 @@ export class PeerTransferManager {
 
   private async streamFileChunks(state: OutgoingTransferState): Promise<void> {
     const channel = this.channels.get(state.peerId);
-    if (!channel || channel.readyState !== 'open') return;
+    if (!channel) return;
 
     const route = await this.inspectConnectionRoute(state.peerId);
     let offset = 0;
@@ -1309,9 +1330,7 @@ export class PeerTransferManager {
         return;
       }
 
-      if (channel.bufferedAmount > BUFFER_HIGH_WATER) {
-        await this.waitForBufferDrain(channel);
-      }
+      await this.waitForRoom(channel);
 
       const sliceEnd = Math.min(offset + state.chunkSize, state.file.size);
       const rawSlice = new Uint8Array(
@@ -1326,7 +1345,11 @@ export class PeerTransferManager {
         chunkIndex,
         payload,
       );
-      channel.send(frameBuffer);
+      if (channel.readyState !== 'open') {
+        this.endOutgoing(state, 'error', PEER_GONE);
+        return;
+      }
+      this.sendFrame(channel, frameBuffer);
 
       offset = sliceEnd;
       chunkIndex += 1;
@@ -1363,7 +1386,11 @@ export class PeerTransferManager {
       kind: 'file-complete',
       transferId: state.transferId,
     };
-    channel.send(JSON.stringify(completeMsg));
+    if (channel.readyState === 'open') channel.send(JSON.stringify(completeMsg));
+    // "Sent" means it left this device, not that up to 4 MB of it is still waiting here.
+    await this.waitUntilSent(channel);
+    if (channel.readyState !== 'open') this.endOutgoing(state, 'error', PEER_GONE);
+    if (!this.outgoing.has(state.transferId)) return;
 
     this.callbacks.onTransferUpdate({
       transferId: state.transferId,
@@ -1404,7 +1431,8 @@ export class PeerTransferManager {
 
     if (!inc || !inc.accepted || inc.isCompleted) return;
     if (this.cancelledIds.has(inc.transferId)) return;
-    if (inc.receivedIndices.has(chunkIndex)) return;
+    if (chunkIndex >= inc.totalChunks || inc.receivedIndices.has(chunkIndex)) return;
+    if (fromPeerId !== inc.peerId && !inc.swarmPeers.includes(fromPeerId)) return;
 
     inc.receivedIndices.add(chunkIndex);
     inc.lastChunkAt = Date.now();
@@ -1430,16 +1458,23 @@ export class PeerTransferManager {
       try {
         plainBytes = await decryptChunk(inc.aesKey, rawPayload);
       } catch {
-        this.failIncoming(inc);
+        this.failIncoming(inc, 'Could not decrypt the file: the pairing keys do not match.');
         return;
       }
     }
 
     if (inc.opfsWriter) {
-      await inc.opfsWriter.writeAt(chunkIndex * inc.chunkSize, plainBytes);
+      try {
+        await inc.opfsWriter.writeAt(chunkIndex * inc.chunkSize, plainBytes);
+      } catch {
+        this.failIncoming(inc, 'Could not save the file. This device may be out of space.');
+        return;
+      }
     } else {
       inc.receivedChunks[chunkIndex] = plainBytes;
     }
+    if (inc.isCompleted) return; // ended while this chunk was being written
+    inc.storedChunks += 1;
     inc.receivedBytes += plainBytes.byteLength;
 
     const progress =
@@ -1466,7 +1501,8 @@ export class PeerTransferManager {
       previewDataUrl: inc.previewDataUrl,
     });
 
-    if (inc.receivedIndices.size >= inc.totalChunks) {
+    // Counted once stored: chunks are decrypted side by side, so the last one to arrive can be ready first.
+    if (inc.storedChunks >= inc.totalChunks) {
       await this.finalizeIncomingTransfer(inc);
     }
   }
@@ -1518,15 +1554,52 @@ export class PeerTransferManager {
     this.incoming.delete(inc.transferId);
   }
 
-  private waitForBufferDrain(channel: RTCDataChannel): Promise<void> {
-    return new Promise((resolve) => {
-      const onLow = (): void => {
-        channel.removeEventListener('bufferedamountlow', onLow);
-        resolve();
-      };
-      channel.bufferedAmountLowThreshold = BUFFER_HIGH_WATER / 2;
-      channel.addEventListener('bufferedamountlow', onLow);
-    });
+  private sendFrame(channel: RTCDataChannel, frame: ArrayBuffer): void {
+    channel.send(frame);
+    this.queuedBytes.set(channel, (this.queuedBytes.get(channel) ?? 0) + frame.byteLength);
+  }
+
+  private waitForRoom(channel: RTCDataChannel): Promise<void> {
+    return this.waitForBuffer(
+      channel,
+      BUFFER_HIGH_WATER / 2,
+      () => channel.bufferedAmount <= BUFFER_HIGH_WATER,
+    );
+  }
+
+  /** Until everything queued so far has left. Other files may keep the buffer full behind it. */
+  private waitUntilSent(channel: RTCDataChannel): Promise<void> {
+    const mark = this.queuedBytes.get(channel) ?? 0;
+    return this.waitForBuffer(
+      channel,
+      0,
+      () =>
+        channel.bufferedAmount === 0 ||
+        (this.queuedBytes.get(channel) ?? 0) - channel.bufferedAmount >= mark,
+    );
+  }
+
+  /** Also returns when the channel closes: `bufferedamountlow` never comes after that. */
+  private async waitForBuffer(
+    channel: RTCDataChannel,
+    lowMark: number,
+    isDone: () => boolean,
+  ): Promise<void> {
+    while (channel.readyState === 'open' && !isDone()) {
+      await new Promise<void>((resolve) => {
+        const wake = (): void => {
+          window.clearTimeout(timer);
+          channel.removeEventListener('bufferedamountlow', wake);
+          channel.removeEventListener('close', wake);
+          resolve();
+        };
+        // Streams of several files share one low mark, so look again now and then as well.
+        const timer = window.setTimeout(wake, 1000);
+        channel.bufferedAmountLowThreshold = lowMark;
+        channel.addEventListener('bufferedamountlow', wake);
+        channel.addEventListener('close', wake);
+      });
+    }
   }
 
   private computeSpeed(bytes: number, startedAt: number): number {

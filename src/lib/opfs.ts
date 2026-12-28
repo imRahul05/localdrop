@@ -29,6 +29,21 @@ export async function cleanupStaleOpfsFiles(): Promise<void> {
   }
 }
 
+/** Frees the temporary copy of one received file, once it has been saved elsewhere. */
+export async function removeOpfsFile(transferId: string): Promise<void> {
+  if (!isOpfsSupported()) return;
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(tempFileName(transferId));
+  } catch {
+    // Already gone, or it was kept in memory
+  }
+}
+
+function tempFileName(transferId: string): string {
+  return `localdrop-${transferId}.part`;
+}
+
 export async function createOpfsWriter(
   transferId: string,
 ): Promise<OpfsFileWriter | null> {
@@ -36,7 +51,7 @@ export async function createOpfsWriter(
 
   try {
     const root = await navigator.storage.getDirectory();
-    const tempName = `localdrop-${transferId}.part`;
+    const tempName = tempFileName(transferId);
     const handle = await root.getFileHandle(tempName, { create: true });
     const writable = await handle.createWritable();
 

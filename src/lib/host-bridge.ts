@@ -13,6 +13,7 @@
  */
 
 import type { LinkController, LinkHostEvent } from '@/lib/link-controller';
+import { removeOpfsFile } from '@/lib/opfs';
 import type { FileTransferItem, PeerTransferManager } from '@/lib/webrtc';
 import type { ClientMessage, PeerDevice } from '@/types/signaling';
 
@@ -147,7 +148,8 @@ export function installHostBridge(deps: HostBridgeDeps): HostBridge | null {
 
   const win = window as WindowWithWebKit;
   const lastProgressAt = new Map<string, number>();
-  const savedTransfers = new Set<string>();
+  /** Transfer id by blob URL, of files handed to the host. */
+  const savedTransfers = new Map<string, string>();
   let disposed = false;
 
   function post(message: Record<string, unknown>): unknown {
@@ -164,8 +166,8 @@ export function installHostBridge(deps: HostBridgeDeps): HostBridge | null {
   }
 
   function saveDownload(item: FileTransferItem): void {
-    if (!item.downloadUrl || savedTransfers.has(item.transferId)) return;
-    savedTransfers.add(item.transferId);
+    if (!item.downloadUrl || savedTransfers.has(item.downloadUrl)) return;
+    savedTransfers.set(item.downloadUrl, item.transferId);
     // The host turns this into a WKDownload and writes it to ~/Downloads/LocalDrop.
     const anchor = document.createElement('a');
     anchor.href = item.downloadUrl;
@@ -311,6 +313,15 @@ export function installHostBridge(deps: HostBridgeDeps): HostBridge | null {
       case 'cancel':
         manager?.cancelTransfer(transferId);
         return true;
+      case 'releaseSaved': {
+        // The host has the file on disk now: drop this page's own copy.
+        const url = typeof payload.url === 'string' ? payload.url : '';
+        const savedId = savedTransfers.get(url);
+        if (!savedId) return false;
+        URL.revokeObjectURL(url);
+        await removeOpfsFile(savedId);
+        return true;
+      }
       case 'sendText': {
         const ids = validPeerIds(payload.peerIds);
         const text = typeof payload.text === 'string' ? payload.text : '';
