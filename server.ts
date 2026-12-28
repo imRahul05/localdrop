@@ -47,6 +47,11 @@ const KEY_TTL_MS = 30 * 60 * 1000;
 const HEARTBEAT_INTERVAL_MS = 25_000;
 const KEY_RATE_WINDOW_MS = 60_000;
 const MAX_KEY_FAILS_PER_MIN = 5;
+/** Higher than for one connection: an office or a phone network shares one address. */
+const MAX_KEY_FAILS_PER_NETWORK = 15;
+/** Six digits are guessable from many addresses at once, so all of them together are limited too. */
+const MAX_KEY_FAILS_TOTAL = 300;
+const ALL_NETWORKS = '*';
 const REPLACED_CLOSE_CODE = 4001;
 const REPLACED_TERMINATE_MS = 5_000;
 const LINK_TTL_MS = 5 * 60 * 1000;
@@ -59,6 +64,8 @@ const clients = new Map<string, ConnectedClient>();
 const keyRooms = new Map<string, KeyRoom>();
 /** Wrong link codes per network group: a new connection must not reset the limit. */
 const failedLinkAttempts = new Map<string, number[]>();
+/** The same for pairing keys, plus one entry for everyone together (`ALL_NETWORKS`). */
+const failedKeyJoins = new Map<string, number[]>();
 const usageStats = createUsageStatsCollector();
 
 function countLiveDevices(): number {
@@ -318,6 +325,26 @@ function isKeyRateLimited(client: ConnectedClient): boolean {
     (ts) => ts > cutoff,
   );
   return client.failedKeyAttempts.length >= MAX_KEY_FAILS_PER_MIN;
+}
+
+function isKeyJoinLimited(client: ConnectedClient): boolean {
+  const fails = (group: string): number =>
+    recentAttempts(failedKeyJoins.get(group) ?? []).length;
+  return (
+    isKeyRateLimited(client) ||
+    fails(client.lanGroup) >= MAX_KEY_FAILS_PER_NETWORK ||
+    fails(ALL_NETWORKS) >= MAX_KEY_FAILS_TOTAL
+  );
+}
+
+function recordFailedKeyJoin(client: ConnectedClient): void {
+  recordFailedKeyAttempt(client);
+  for (const group of [client.lanGroup, ALL_NETWORKS]) {
+    failedKeyJoins.set(group, [
+      ...recentAttempts(failedKeyJoins.get(group) ?? []),
+      Date.now(),
+    ]);
+  }
 }
 
 function recordFailedKeyAttempt(client: ConnectedClient): void {
@@ -595,7 +622,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
     }
 
     case 'join-key': {
-      if (isKeyRateLimited(client)) {
+      if (isKeyJoinLimited(client)) {
         sendJson(client.socket, {
           type: 'key-error',
           message: 'Too many invalid attempts. Please wait a minute.',
@@ -605,7 +632,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
 
       const normalized = normalizeCode(msg.key);
       if (!normalized) {
-        recordFailedKeyAttempt(client);
+        recordFailedKeyJoin(client);
         sendJson(client.socket, {
           type: 'key-error',
           message: 'Enter a valid 6-digit pairing key.',
@@ -616,7 +643,7 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
       const room = keyRooms.get(normalized);
       if (!room || room.expiresAt < Date.now()) {
         if (room) keyRooms.delete(normalized);
-        recordFailedKeyAttempt(client);
+        recordFailedKeyJoin(client);
         sendJson(client.socket, {
           type: 'key-error',
           message: 'Pairing key not found or expired.',
@@ -644,7 +671,6 @@ function handleClientMessage(client: ConnectedClient, raw: string): void {
         type: 'peers',
         peers: getVisiblePeersFor(client),
       });
-      usageStats.recordKeyCreated();
       break;
     }
 
@@ -808,8 +834,10 @@ async function bootstrap(): Promise<void> {
 
   const expiryTimer = setInterval(() => {
     const now = Date.now();
-    for (const [group, attempts] of failedLinkAttempts.entries()) {
-      if (recentAttempts(attempts).length === 0) failedLinkAttempts.delete(group);
+    for (const failed of [failedLinkAttempts, failedKeyJoins]) {
+      for (const [group, attempts] of failed.entries()) {
+        if (recentAttempts(attempts).length === 0) failed.delete(group);
+      }
     }
     for (const [code, room] of keyRooms.entries()) {
       if (room.expiresAt < now) {

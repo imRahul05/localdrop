@@ -507,6 +507,29 @@ test('wrong codes are limited per connection and per network group', async () =>
   assert.equal(of(host, 'link-request').length, 0);
 });
 
+test('a new connection does not reset the limit on wrong pairing keys', async () => {
+  await reset();
+  const ip = '203.0.113.40';
+  const host = await register('host', { secret: newSecret(), ip: '203.0.113.41' });
+  host.send({ type: 'create-key' });
+  await settle();
+  const { key } = last(host, 'key-created');
+  for (let round = 0; round < 3; round += 1) {
+    const guesser = await register(`guesser ${round}`, { ip });
+    for (let i = 0; i < 5; i += 1) guesser.send({ type: 'join-key', key: wrongCode(key) });
+    await settle();
+  }
+  const fresh = await register('fresh', { ip });
+  fresh.send({ type: 'join-key', key });
+  await settle();
+  assert.match(last(fresh, 'key-error').message, /Too many/);
+
+  const elsewhere = await register('elsewhere', { ip: '203.0.113.42' });
+  elsewhere.send({ type: 'join-key', key });
+  await settle();
+  assert.equal(last(elsewhere, 'key-joined').key, key);
+});
+
 test('a rename reaches every connection of the device and nobody else', async () => {
   await reset();
   const secret = newSecret();

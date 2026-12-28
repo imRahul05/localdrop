@@ -558,7 +558,7 @@ export default function HomePage() {
                 (item) => item.id !== msg.peerId,
               ),
             );
-            manager.closePeer(msg.peerId);
+            manager.peerLeft(msg.peerId);
             callController.handlePeerLeft(msg.peerId);
             break;
           }
